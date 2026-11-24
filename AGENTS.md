@@ -57,7 +57,8 @@ npm pack --dry-run --json --ignore-scripts
 ## 约束
 
 - **文件夹只是 UI 元数据**。不改会话格式、DSH 安装目录、工作区成员关系，也不能跨工作区移动。
-- **数据存在 host 端，不在 localStorage**。DSH Desktop、DeepSeek Harness 等不同桌面壳各有自己的 localStorage，所以所有键都经 host 路由读写同一个文件。写入带 `previous`，与文件当前值不一致时返回 409 和最新数据，客户端回退并提示。路由只服务 owner peer（`connection.admit`），并要求 `x-dsh-plugin` 头。
+- **数据存在 host 端，不在 localStorage**。DSH Desktop、DeepSeek Harness 等不同桌面壳各有自己的 localStorage，所以所有键都经 host 路由读写同一个文件。写入带 `previous`，与文件当前值不一致时返回 409 和最新数据，客户端回退并提示。路由只服务 owner peer，并要求 `x-dsh-plugin` 头。
+  - 判权用 `webServer.register` 传给 handler 的第三个参数 `peer`：路由不声明 `auth` 时默认 `required`，WebServer 会先经 `webserver/authorize` 做 Host/Origin 围栏和凭据校验，再把 admitted Peer 交给 handler。不要自己 `ctx.get('connection').admit(req)`——那个服务没有注入解析，读 `connection.authentication` 会抛 `cannot get property "connection.authentication" without inject`，旧实现因此每个请求刷一条堆栈日志并静默降级成只查 Host 头。
 - **存储格式 `dsh.session-manager.v1` 是兼容边界**。用户已有数据；要改结构就升版本号并写迁移，校验失败时绝不能覆盖旧数据。
 - **CSS 全局生效，所有 class 必须用 `dsmgr-` 前缀**。插件样式不做隔离，`dsh-plugin-tool-management` 占用了 `.dsm-*`，曾经因此让文件夹名宽度变成 0、会话点不动（0.1.8–0.1.9）。`ui-regression.test.cjs` 有命名空间测试守着。`data-dsm-key` 是属性不是 class，不受影响。
 - 加 `container-type` 或 `@container` 前，想清楚别的插件的 `@container` 规则会不会命中我们的元素。

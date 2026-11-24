@@ -20,15 +20,12 @@ function respond(res, status, body) {
   res.end(payload);
 }
 
-// Same fence as other host plugins: the host's admit() (Host/Origin fence + browser auth, owner peers only).
-// Without it, fall back to a loopback Host check; the required custom header makes cross-origin pages preflight and fail.
-function rejection(req, connection) {
-  let admission;
-  try { admission = connection?.admit?.(req); } catch (error) { console.error('dsh-session-manager: admit failed, using loopback check', error); }
-  if (admission) return 'rejection' in admission ? admission.rejection : admission.peer?.principal?.kind === 'owner' ? null : 403;
-  let host;
-  try { host = new URL('http://' + (req.headers.host ?? '')).hostname; } catch { return 403; }
-  return host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host) ? null : 403;
+// The route below declares no auth policy, so WebServer asks Connection to verify the request and hands the
+// admitted Peer to the handler: Host/Origin fence and credentials are already decided when we see it.
+// Only the owner may read or write this machine's plugin data.
+function rejection(req, peer) {
+  if (peer?.principal?.kind !== 'owner') return 403;
+  return req.headers['x-dsh-plugin'] === name ? null : 403;
 }
 
 async function readBody(req) {
@@ -43,7 +40,7 @@ async function readBody(req) {
   catch { throw Object.assign(new Error('Invalid JSON'), { status: 400 }); }
 }
 
-export function createHandler({ file = storageFile(), connection = () => undefined } = {}) {
+export function createHandler({ file = storageFile() } = {}) {
   let queue = Promise.resolve();
   // One request at a time, so a read-compare-write never interleaves with another write from this host.
   const serial = (task) => { const run = queue.then(task); queue = run.catch(() => {}); return run; };
@@ -62,11 +59,10 @@ export function createHandler({ file = storageFile(), connection = () => undefin
     await writeFile(temp, JSON.stringify(data, null, 2));
     await rename(temp, file);
   };
-  return async function handle(req, res) {
+  return async function handle(req, res, peer) {
     try {
-      const status = rejection(req, connection());
+      const status = rejection(req, peer);
       if (status) return respond(res, status, { ok: false, error: 'Forbidden' });
-      if (req.headers['x-dsh-plugin'] !== name) return respond(res, 403, { ok: false, error: 'Forbidden' });
       if (req.method === 'GET') return respond(res, 200, { ok: true, data: await serial(load) });
       if (req.method !== 'POST') return respond(res, 405, { ok: false, error: 'Method not allowed' });
       const { key, value, previous } = await readBody(req);
@@ -90,8 +86,9 @@ export function createHandler({ file = storageFile(), connection = () => undefin
 
 export function apply(ctx) {
   ctx.inject(['webServer'], (webCtx) => {
+    // No `auth` on the route: WebServer defaults to `required`, so Connection admits the Peer first.
     webCtx.effect(() => webCtx.webServer.register({
-      kind: 'exact', path: ROUTE, handler: createHandler({ connection: () => ctx.get?.('connection') }),
+      kind: 'exact', path: ROUTE, handler: createHandler(),
     }), 'dsh-session-manager: storage route');
   });
 }

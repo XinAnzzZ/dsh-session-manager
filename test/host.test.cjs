@@ -10,11 +10,11 @@ const loadHost = () => import(pathToFileURL(path.join(__dirname, '..', 'index.js
 const request = (method, body, headers = {}) => Object.assign((async function* () { if (body !== undefined) yield Buffer.from(JSON.stringify(body)); })(), {
   method, headers: { host: '127.0.0.1:43120', 'x-dsh-plugin': 'dsh-session-manager', ...headers },
 });
-function call(handler, req) {
+function call(handler, req, peer = OWNER) {
   return new Promise((resolve) => {
     const res = { headersSent: false, writeHead(status) { this.status = status; this.headersSent = true; },
       end(payload) { resolve({ status: this.status, body: JSON.parse(payload) }); } };
-    handler(req, res);
+    handler(req, res, peer);
   });
 }
 function tempFile(t) {
@@ -22,6 +22,7 @@ function tempFile(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return path.join(dir, 'nested', 'storage.json');
 }
+const OWNER = { principal: { kind: 'owner' } };
 
 test('host route reads an absent file as empty, writes atomically and rejects stale previous values', async t => {
   const { createHandler } = await loadHost();
@@ -39,20 +40,43 @@ test('host route reads an absent file as empty, writes atomically and rejects st
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['storage.json']);
 });
 
-test('host route fences requests: owner peers only, plugin header, loopback host, known keys', async t => {
+test('host route fences requests: owner peers only, plugin header, known keys', async t => {
   const { createHandler } = await loadHost();
   const file = tempFile(t);
   const handler = createHandler({ file });
   assert.equal((await call(handler, request('GET', undefined, { 'x-dsh-plugin': '' }))).status, 403);
-  assert.equal((await call(handler, request('GET', undefined, { host: 'evil.example' }))).status, 403);
-  assert.equal((await call(handler, request('POST', { key: 'other', value: 'x', previous: null }))).status, 400);
-  assert.equal((await call(handler, request('PUT'))).status, 405);
-  const peer = (kind) => createHandler({ file, connection: () => ({ admit: () => ({ peer: { principal: { kind } } }) }) });
-  assert.equal((await call(peer('guest'), request('GET'))).status, 403);
-  assert.equal((await call(peer('owner'), request('GET', undefined, { host: 'lan-name' }))).status, 200);
-  const denied = createHandler({ file, connection: () => ({ admit: () => ({ rejection: 401 }) }) });
-  assert.equal((await call(denied, request('GET'))).status, 401);
+  assert.equal((await call(handler, request('POST', { key: 'other', value: 'x', previous: null }), OWNER)).status, 400);
+  assert.equal((await call(handler, request('PUT'), OWNER)).status, 405);
+  for (const peer of [{ principal: { kind: 'guest' } }, null, {}]) {
+    assert.equal((await call(handler, request('GET'), peer)).status, 403);
+    assert.equal((await call(handler, request('POST', { key: 'k', value: 'a', previous: null }), peer)).status, 403);
+  }
+  // WebServer only calls the handler after admitting a Peer; without one nothing passes the fence.
+  assert.equal(await new Promise((resolve) => {
+    const res = { writeHead(status) { this.status = status; }, end() { resolve(this.status); } };
+    handler(request('GET'), res);
+  }), 403);
   assert.equal(fs.existsSync(file), false);
+});
+
+test('apply registers one exact route and declares no auth, so WebServer requires an admitted Peer', async () => {
+  const { apply, ROUTE } = await loadHost();
+  const routes = [];
+  const ctx = {
+    inject(services, callback) {
+      assert.deepEqual(Array.from(services), ['webServer']);
+      callback({
+        effect: (install) => install(),
+        webServer: { register: (route) => { routes.push(route); return () => {}; } },
+      });
+    },
+  };
+  apply(ctx);
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].kind, 'exact');
+  assert.equal(routes[0].path, ROUTE);
+  assert.equal('auth' in routes[0], false);
+  assert.equal(typeof routes[0].handler, 'function');
 });
 
 test('client host storage writes in order and restores the host copy when a write is rejected', async () => {
