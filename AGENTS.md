@@ -51,6 +51,7 @@ npm pack --dry-run --json --ignore-scripts
 - `discover()` 从原生 slot 的 `inject()` 取重命名、归档回调。这不是公开 API（源码里标了 `shortcut:`），DSH 升级后先确认它还能拿到；拿不到必须退回原生列表，不能半残地渲染。
   - 0.2.2 起内置归档不再是 `sidebar.workspaces.session.menu.item` 的 slot 条目，改为 `ctx.uiWorkspace.archiveSession` + `sidebar.workspaces.session.row.action` 里的悬停按钮。`discover()` 按「row.action → menu.item → `uiWorkspace.archiveSession`」顺序取，并对这两个 slot 都订阅 reconcile。
 - 弹窗锚点用 `anchor`（元素）或 `anchorPoint`（`{x, y}` 视口坐标）。`getAnchorRect` 在 rc.3 已删除，传了会被静默忽略、弹窗跑到默认位置；右键菜单传光标坐标，行内按钮弹窗传元素。`useAnchoredPosition` 也一起删了。
+- 会话行右键和「更多操作」按钮走同一个 `Actions` 菜单（`setMenuAt({ key, x, y })` 定位到光标），标签只是其中一项。不要再让右键直接弹属性清单（issue #1）：树视图接管了整行，拦掉原生菜单后其他插件注册到 `sidebar.workspaces.session.menu.item` 的条目就彻底不可达，所以右键至少要让本行的完整动作菜单可达。这些外部条目本身仍不渲染，`discover()` 只从中取归档回调。
 - 客户端 primitives 的 API 会随版本增删且不报错。升级 DSH 后先跑一遍测试和 `ui-regression.test.cjs` 的锚点断言，别等用户报告弹窗位置不对。
 - 打开、新建、重命名、归档、恢复、置顶会话一律走原生接口，插件不自己改会话数据。
 

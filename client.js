@@ -1058,10 +1058,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             style: { paddingLeft: 8 + 20 * (row.depth + (folder ? 1 : 0)) },
             'data-kind': row.kind, 'data-archived': !folder && row.archived || undefined,
             ...dropProps(key, row.workspaceId, folder ? { folderId: row.id } : { sessionParent: row.parentId }),
+            // Right-click opens the row's own menu at the cursor, like the More actions button; drafts have no actions.
             onContextMenu: (event) => {
-              if (!folder && (row.blank || row.archived)) return;
+              if (!folder && row.blank) return;
               event.preventDefault(); event.stopPropagation();
-              if (folder) setMenuAt({ key, x: event.clientX, y: event.clientY }); else openTags(row, { x: event.clientX, y: event.clientY });
+              setMenuAt({ key, x: event.clientX, y: event.clientY });
             },
             onClick: (event) => {
               select(event, row);
@@ -1094,7 +1095,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           !folder && !row.archived && pinned.has(row.id) && h('span', { className: 'dsmgr-pin', 'aria-label': t('pin'), title: t('pin') }, icon('PinFill', { size: 14 })),
           h('span', { className: 'dsmgr-actions', onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(), draggable: false,
             onDragStart: (event) => event.preventDefault() },
-          h(Actions, { label: t('more'), disabled: busy, point: folder && menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: folder ? [
+          h(Actions, { label: t('more'), disabled: busy, point: menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: folder ? [
             item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: row.workspaceId, parentId: row.id })),
             item('session', t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
             item('rename', t('rename'), 'EditOutline', () => rename(row)),

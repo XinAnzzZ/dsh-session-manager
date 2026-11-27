@@ -889,7 +889,7 @@ test('nested folder icons cycle tones by depth and native menu exposes new, rena
   assert.equal(menus[0].props.portal, true);
 });
 
-test('right-clicking a folder opens its menu at the cursor; sessions open the tag checklist, drafts keep the browser default', t => {
+test('right-clicking a row opens its action menu at the cursor; drafts keep the browser default', async t => {
   const app = setup(t);
   let prevented = false;
   row(app.render(), 'folder:a').props.onContextMenu(event({ clientX: 40, clientY: 90, preventDefault() { prevented = true; } }));
@@ -904,10 +904,21 @@ test('right-clicking a folder opens its menu at the cursor; sessions open the ta
   let draftPrevented = false;
   row(app.tree, 'session:blank').props.onContextMenu(event({ preventDefault() { draftPrevented = true; } }));
   assert.equal(draftPrevented, false);
-  row(app.tree, 'session:s1').props.onContextMenu(event({ clientX: 10, clientY: 20, preventDefault() {} }));
-  const tagMenu = nodes(app.render(), node => node.type === 'native-menu' && node.props.items.some(item => item.id === '\0new-tag'))[0];
-  assert.ok(tagMenu, 'Expected tag checklist');
-  assert.deepEqual(tagMenu.props.anchorPoint, { x: 10, y: 20 });
+  let sessionPrevented = false;
+  row(app.render(), 'session:s1').props.onContextMenu(event({ clientX: 10, clientY: 20, preventDefault() { sessionPrevented = true; } }));
+  assert.equal(sessionPrevented, true);
+  menu = nodes(row(app.render(), 'session:s1'), node => node.type === 'native-menu')[0];
+  assert.equal(menu.props.open, true);
+  assert.deepEqual(menu.props.anchorPoint, { x: 10, y: 20 });
+  assert.deepEqual(menu.props.items.map(item => item.id), ['pin', 'rename', 'tags', 'archive']);
+  menu.props.onClose();
+  assert.equal(nodes(row(app.render(), 'session:s1'), node => node.type === 'native-menu')[0].props.open, false);
+  // Archived rows sit behind the Archived toggle; they get the same cursor menu with their single Restore action.
+  await app.click(button(app.render(), 'Archived'));
+  row(app.render(), 'session:archived').props.onContextMenu(event({ clientX: 5, clientY: 6, preventDefault() {} }));
+  menu = nodes(row(app.render(), 'session:archived'), node => node.type === 'native-menu')[0];
+  assert.deepEqual(menu.props.items.map(item => item.id), ['restore']);
+  assert.deepEqual(menu.props.anchorPoint, { x: 5, y: 6 });
 });
 
 test('session rows have a quick archive button; archived rows get quick restore; drafts get neither', async t => {
@@ -1002,7 +1013,11 @@ test('tags: checklist toggles persist, rows show dots, header filter narrows the
   const TAGS = 'dsh.session-manager.tags';
   const saved = () => JSON.parse(app.storage.other[TAGS]).sessions;
   const tagMenu = () => nodes(app.render(), node => node.type === 'native-menu' && node.props.anchor === null)[0];
-  const openFor = key => row(app.render(), key).props.onContextMenu(event({ clientX: 1, clientY: 2 }));
+  // Right-click opens the row's action menu; Tags… is one of its items.
+  const openFor = key => {
+    row(app.render(), key).props.onContextMenu(event({ clientX: 1, clientY: 2 }));
+    nodes(row(app.render(), key), node => node.type === 'native-menu' && node.props.items.some(item => item.id === 'tags'))[0].props.onSelect('tags');
+  };
   openFor('session:s1');
   assert.deepEqual(tagMenu().props.items.filter(item => item.id && !item.type).map(item => item.id).slice(0, 2), ['todo', 'revisit']);
   tagMenu().props.onSelect('todo');

@@ -40,6 +40,14 @@ test('menus anchor with anchorPoint/anchor: getAnchorRect was removed in DSH rc.
   assert.match(source, /anchorPoint: point \? \{ x: point\.x, y: point\.y \} : undefined, anchor,/);
   assert.match(source, /anchor: null, anchorPoint: point/);
 });
+test('right-click opens the row action menu; tags stay a menu item, never the context menu itself', () => {
+  // Issue #1: hijacking the session context menu made every other session menu item unreachable.
+  const handler = source.match(/onContextMenu: \(event\) => \{([\s\S]*?)\n {12}\},/)[1];
+  assert.doesNotMatch(handler, /openTags/);
+  assert.match(handler, /setMenuAt\(\{ key, x: event\.clientX, y: event\.clientY \}\)/);
+  assert.match(source, /point: menuAt\?\.key === key \? menuAt : null/);
+  assert.match(source, /item\('tags', t\('tagsMenu'\)/);
+});
 test('settings owns native mode switch without footer registration; modal uses native primitives', () => {
   assert.match(source, /ctx.slots.inject\('settings.section'/);
   assert.match(source, /h\(ui.Switch, \{ checked: !native/);
