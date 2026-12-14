@@ -618,6 +618,10 @@ module.exports = function createPlugin(React, model, persistence, ui) {
     return React.useSyncExternalStore(source.subscribe, source.getSnapshot);
   }
   const icon = (name, props) => h(ui['Icon' + name + 'Regular'], { size: 16, ...props });
+  // No crosshair artwork ships with the client primitives; this matches their 16px / 1px stroke geometry.
+  const CrosshairIcon = () => h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1, strokeLinecap: 'round', 'aria-hidden': true },
+  h('circle', { cx: 8, cy: 8, r: 5.5 }), h('path', { d: 'M8 2.5v3M8 10.5v3M2.5 8h3M10.5 8h3' }));
   // Nesting level tint cycles violet → teal → pink; hues avoid the native state colors (blue/amber/green/red).
   function FolderIcon({ depth, open = true }) {
     return h('span', { className: 'dsmgr-folder-icon', 'data-tone': depth === undefined ? undefined : depth % 3 }, icon(open ? 'FolderOpen' : 'FolderClose'));
@@ -997,7 +1001,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           disabled: busy, onClick: (event) => { event.stopPropagation(); onClick(event); } }, label);
         const iconButton = (label, artwork, onClick, disabled = false) => h('button', { type: 'button', className: 'dsmgr-icon-button',
           title: label, 'aria-label': label, disabled: disabled || busy,
-          onClick: (event) => { event.stopPropagation(); onClick(event); } }, icon(artwork));
+          onClick: (event) => { event.stopPropagation(); onClick(event); } }, typeof artwork === 'string' ? icon(artwork) : artwork);
         const item = (id, label, artwork, action, disabled = false, danger = false) => ({ id, label, icon: icon(artwork), action, disabled, danger });
         const undo = () => { store.undo(); setMessage(t('undone')); };
         const activity = model.treeActivity(state, workspaces, sessions, statuses);
@@ -1005,7 +1009,10 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const workspaceTitle = (group) => group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace');
         const [reveal, setReveal] = React.useState(null);
         React.useEffect(() => {
-          if (reveal) rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify('session:' + reveal.id) + ']')?.scrollIntoView({ block: 'nearest' });
+          if (!reveal) return;
+          const row = rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify('session:' + reveal.id) + ']');
+          row?.scrollIntoView({ block: 'nearest' });
+          row?.focus();
         }, [reveal]);
         // Jumping expands the workspace and every folder holding the session (persisted, like a manual expand), then scrolls to it.
         function revealSession(id) {
@@ -1170,15 +1177,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               ? h('span', { className: 'dsmgr-filter-chip' }, tagDot(filterTag), h('span', { className: 'dsmgr-filter-name' }, filterTag.name),
                 iconButton(t('clearFilter'), 'CloseOutline', () => setTagFilter(null)))
               : t('workspace')),
+            iconButton(t('locateCurrent'), h(CrosshairIcon), () => {
+              setQuery(''); setSearchOpen(false); setTagFilter(null);
+              if (archived.has(currentId)) setShowArchived(true);
+              revealSession(currentId);
+            }, !currentId),
             !searchOpen && !filterTag && activitySummary(activity.total, 'totalSummary', { withWorkspace: true }),
-            h('button', { type: 'button', className: 'dsmgr-icon-button', title: t('locateCurrent'), 'aria-label': t('locateCurrent'),
-              disabled: busy || !currentId, onClick: () => {
-                setQuery(''); setSearchOpen(false); setTagFilter(null);
-                if (archived.has(currentId)) setShowArchived(true);
-                revealSession(currentId);
-              } }, h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
-              strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true },
-            h('circle', { cx: 8, cy: 8, r: 6 }), h('path', { d: 'M8 0.75v3.5M8 11.75v3.5M0.75 8h3.5M11.75 8h3.5' }))),
             !searchOpen && h(TagFilter, { tags, active: tagFilter, t, onPick: (id) => setTagFilter((current) => current === id ? null : id) }),
             searchOpen ? h('div', { className: 'dsmgr-search' }, icon('SearchOutline'),
               h('input', { ref: searchRef, type: 'text', value: query, maxLength: 500, 'aria-label': t('search'), placeholder: t('search'),
@@ -1373,7 +1377,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
 
 const styles = `
 .dsmgr{display:flex;flex-direction:column;min-height:0;font:inherit;color:var(--dsw-alias-label-primary);height:100%;padding-right:var(--dsh-sidebar-inline-padding,8px);box-sizing:border-box}
-.dsmgr header{display:flex;align-items:center;gap:4px;height:36px;min-height:36px;margin:2px -4px 4px 0;padding-left:4px;color:var(--dsw-alias-label-tertiary)}.dsmgr-heading{flex:1;font-weight:400}.dsmgr button,.dsmgr-dialog button{font:inherit;cursor:pointer}.dsmgr-tree{min-height:0;overflow:auto;flex:1}.dsmgr-row{box-sizing:border-box;display:flex;align-items:center;gap:6px;height:32px;padding:0 8px;border-radius:var(--dsw-radius-md);cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);flex-shrink:0}
+.dsmgr header{display:flex;align-items:center;gap:4px;height:36px;min-height:36px;margin:2px -4px 4px 0;padding-left:4px;color:var(--dsw-alias-label-tertiary)}.dsmgr-heading{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400}.dsmgr button,.dsmgr-dialog button{font:inherit;cursor:pointer}.dsmgr-tree{min-height:0;overflow:auto;flex:1}.dsmgr-row{box-sizing:border-box;display:flex;align-items:center;gap:6px;height:32px;padding:0 8px;border-radius:var(--dsw-radius-md);cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);flex-shrink:0}
 .dsmgr-row:hover,.dsmgr-row[aria-current=page]{background:var(--dsw-alias-interactive-bg-hover)}.dsmgr-selected[aria-selected=true]{background:var(--dsw-alias-interactive-bg-active)}
 .dsmgr-row[data-drop-target=into]{background:var(--dsw-alias-interactive-bg-hover-accent);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}.dsmgr-row[data-drop-target=before]{box-shadow:inset 0 2px 0 var(--dsw-alias-state-business-primary)}.dsmgr-row[data-drop-target=after]{box-shadow:inset 0 -2px 0 var(--dsw-alias-state-business-primary)}
 .dsmgr-chevron{display:none;color:var(--dsw-alias-label-caption)}.dsmgr-workspace:hover>.dsmgr-chevron{display:inline-flex}.dsmgr-workspace:hover>.dsmgr-workspace-folder{display:none}.dsmgr-arrow{transition:transform .15s var(--ds-ease-in-out)}.dsmgr-arrow-open{transform:rotate(90deg)}

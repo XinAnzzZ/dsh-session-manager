@@ -62,7 +62,7 @@ function renderer(calls = []) {
     const host = { ...node, children: resolve(node.children, path + '.children') };
     host.props.ref && (host.props.ref.current = {
       showModal() {}, close() {}, focus() {}, querySelectorAll() { return []; }, querySelector(selector) {
-        return { getBoundingClientRect() { return { left: 0, bottom: 0 }; },
+        return { getBoundingClientRect() { return { left: 0, bottom: 0 }; }, focus() { calls.push(['focus', selector]); },
           scrollIntoView(options) { calls.push(['scroll', selector, options]); } };
       },
     });
@@ -300,9 +300,8 @@ test('workspace menu uses the native workspace picker and preserves draft on sel
 test('locate is the first header action, using a crosshair instead of a menu item', t => {
   const app = setup(t);
   const header = nodes(app.render(), node => node.type === 'header')[0];
-  const actions = nodes(header, node => node.type === 'button' && ['Locate current session', 'Filter by tag', 'Search sessions', 'More actions'].includes(node.props['aria-label']));
-  assert.deepEqual(actions.map(node => node.props['aria-label']), ['Locate current session', 'Filter by tag', 'Search sessions', 'More actions']);
-  const locate = actions[0];
+  const locate = nodes(header, node => node.type === 'button')[0];
+  assert.equal(locate.props['aria-label'], 'Locate current session');
   assert.equal(nodes(locate, node => node.type === 'svg' && node.props['aria-hidden'] === true).length, 1);
   const menu = nodes(header, node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'More actions')[0];
   assert.equal(menu.props.items.some(item => item.id === 'locateCurrent'), false);
@@ -332,6 +331,7 @@ test('locate current clears filters, expands ancestors, and reveals a session be
   assert.equal(nodes(tree, node => node.props.className === 'dsmgr-filter-chip').length, 0);
   assert.equal(app.calls.some(call => call[0] === 'openSession'), false);
   assert.ok(app.calls.some(call => call[0] === 'scroll' && call[1].includes('session:s1')));
+  assert.ok(app.calls.some(call => call[0] === 'focus' && call[1].includes('session:s1')));
   const scrolls = app.calls.filter(call => call[0] === 'scroll').length;
   await app.click(button(tree, 'Locate current session'));
   app.render();

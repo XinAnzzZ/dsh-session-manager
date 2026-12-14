@@ -35,6 +35,13 @@ test('hover actions replace time and pin; size containment stays on summary rows
   assert.doesNotMatch(source, /\.dsmgr\{[^}]*container-type:/);
   assert.match(source, /\.dsmgr-row\[data-kind=folder\],\.dsmgr-workspace\{width:100%;container-type:inline-size\}\.dsmgr header\{container-type:inline-size\}/);
 });
+test('locate button matches native icon geometry (16px box, 1px stroke) and the heading can shrink', () => {
+  assert.match(source, /strokeWidth: 1, strokeLinecap: 'round'/);
+  assert.match(source, /h\('circle', \{ cx: 8, cy: 8, r: 5\.5 \}\)/);
+  assert.match(source, /\.dsmgr-heading\{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap/);
+  // One button helper for header icons: a node may be passed instead of an artwork name.
+  assert.match(source, /typeof artwork === 'string' \? icon\(artwork\) : artwork/);
+});
 test('menus anchor with anchorPoint/anchor: getAnchorRect was removed in DSH rc.3 and is silently ignored', () => {
   assert.doesNotMatch(source, /getAnchorRect/);
   assert.match(source, /anchorPoint: point \? \{ x: point\.x, y: point\.y \} : undefined, anchor,/);
