@@ -1135,3 +1135,21 @@ test('dragging folders: row edges place before/after, a session row places after
   assert.deepEqual(JSON.parse(app.storage.raw).folders.map(folder => folder.id), ['a', 'b']);
   assert.equal(app.storage.writes, 2);
 });
+
+test('dropping into a collapsed folder opens it, and an open target is left alone', t => {
+  const app = setup(t, { state: { ...fixtureState(), expanded: { 'folder:a': false } } });
+  let tree = app.render();
+  row(tree, 'folder:b').props.onDragStart(event());
+  row(tree, 'folder:a').props.onDrop(event());
+  let saved = JSON.parse(app.storage.raw);
+  assert.equal(saved.expanded['folder:a'], true);
+  assert.equal(saved.folders.find(folder => folder.id === 'b').parentId, 'a');
+  const writes = app.storage.writes;
+  // The target is already open now: a second drop must not add another expansion write.
+  tree = app.render();
+  row(tree, 'session:s1').props.onDragStart(event());
+  row(tree, 'folder:a').props.onDrop(event());
+  saved = JSON.parse(app.storage.raw);
+  assert.equal(saved.sessionFolders.s1, 'a');
+  assert.equal(app.storage.writes, writes + 1);
+});

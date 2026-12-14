@@ -392,11 +392,16 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (folderId) change((previous) => model.moveItems(previous, [{ kind: 'session', id, workspaceId }], { workspaceId, folderId }));
           ctx.uiWorkspace.openSession(id);
         }
-        function drop(event, transform) {
+        // Dropping into a collapsed folder (or workspace) opens it, so the moved rows are visible where they landed.
+        function drop(event, transform, revealKey) {
           event.preventDefault(); event.stopPropagation();
           if (!dragging || busy) return;
           try { const before = store.getSnapshot();
-            change(transform, { drag: true });
+            // The target is opened in the same write, so the rows land visible; presentation-only, so undo is unaffected.
+            change((previous) => {
+              const next = transform(previous);
+              return revealKey && previous.expanded[revealKey] === false ? model.setExpanded(next, revealKey, true) : next;
+            }, { drag: true });
             setSelection({ selection: [], anchor: null });
             if (store.getSnapshot() !== before) setMessage(t('moved'));
           } catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
@@ -428,7 +433,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             const zone = zoneOf(event, folderId, sessionParent);
             if (!zone) return;
             drop(event, (previous) => zone === 'into' ? model.moveItems(previous, dragging, { workspaceId, folderId })
-              : model.placeItems(previous, dragging, { workspaceId, refId: sessionParent !== undefined ? sessionParent : folderId, after: zone === 'after' }));
+              : model.placeItems(previous, dragging, { workspaceId, refId: sessionParent !== undefined ? sessionParent : folderId, after: zone === 'after' }),
+            zone === 'into' ? (folderId === null ? workspaceKey(workspaceId) : 'folder:' + folderId) : null);
           },
         });
         function toggle(key, open) {
