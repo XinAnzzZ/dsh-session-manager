@@ -560,7 +560,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   const dictionaries = {
     zh: {
       summary: '含子文件夹', workspaceSummary: '含工作区内所有文件夹', totalSummary: '所有工作区（含未分组）', total: '未归档会话', idle: '空闲',
-      title: '会话管理', folder: '新建文件夹', session: '新建会话', rename: '重命名', remove: '删除文件夹',
+      title: '会话管理', folder: '新建文件夹', session: '新建会话', addWorkspace: '新建工作区…', locateCurrent: '定位当前会话', locateMissing: '当前会话不在列表中', pickerMissing: '工作区选择器不可用', rename: '重命名', remove: '删除文件夹',
       pin: '置顶', unpin: '取消置顶', archive: '归档', restore: '恢复', archived: '已归档',
       cancel: '取消', save: '保存', delete: '删除', archiveSessions: '同时归档其中会话',
       deleteMessage: '将删除此文件夹及子文件夹，其中会话（包括已归档会话的分组记录）移至工作区根目录。正在运行的会话不会被强制停止。',
@@ -587,7 +587,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
     },
     en: {
       summary: 'Includes subfolders', workspaceSummary: 'Includes all folders in this workspace', totalSummary: 'All workspaces, including ungrouped', total: 'Unarchived sessions', idle: 'Idle',
-      title: 'Session Manager', folder: 'New folder', session: 'New session', rename: 'Rename', remove: 'Delete folder',
+      title: 'Session Manager', folder: 'New folder', session: 'New session', addWorkspace: 'Add workspace…', locateCurrent: 'Locate current session', locateMissing: 'Current session is not in the list', pickerMissing: 'Workspace picker is unavailable', rename: 'Rename', remove: 'Delete folder',
       pin: 'Pin', unpin: 'Unpin', archive: 'Archive', restore: 'Restore', archived: 'Archived',
       cancel: 'Cancel', save: 'Save', delete: 'Delete', archiveSessions: 'Also archive its sessions',
       deleteMessage: 'Delete this folder and its subfolders. Their sessions, including archived assignments, move to the workspace root. Running sessions will not be forcibly stopped.',
@@ -624,7 +624,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   }
   // point: client-viewport coordinates of a right-click; the menu then opens at the cursor instead of under the button.
   // A point-anchored menu is anchored on the point itself, so the trigger button stays in the row.
-  function Actions({ label, items, disabled = false, point = null, onPointClose }) {
+  function Actions({ label, items, disabled = false, point = null, onPointClose, triggerRef }) {
     const [open, setOpen] = React.useState(false);
     const shown = open || point !== null;
     const close = () => { setOpen(false); onPointClose?.(); };
@@ -632,7 +632,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       anchorPoint: point ? { x: point.x, y: point.y } : undefined, anchor,
       items: items.map((item) => ({ ...item, disabled: disabled || item.disabled })),
       onSelect: (id) => { close(); items.find((item) => item.id === id)?.action(); } });
-    const trigger = (onClick, key) => h('button', { key, type: 'button', className: 'dsmgr-icon-button', title: label, 'aria-label': label,
+    const trigger = (onClick, key) => h('button', { key, ref: triggerRef, type: 'button', className: 'dsmgr-icon-button', title: label, 'aria-label': label,
       'aria-haspopup': 'menu', 'aria-expanded': shown, disabled, onClick: (event) => { event.stopPropagation(); onClick(); } }, icon('EllipsisOutline'));
     return point
       ? [trigger(close, 'trigger'), menu(null, 'menu')]
@@ -826,7 +826,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           || typeof ctx.sessions.create !== 'function' || typeof ctx.uiWorkspace.openSession !== 'function') return null;
         return { rename: face.requestSessionRename, archive };
       }
-      function Tree({ wide, expandSidebar, useSessionStatus, usePanelInfo }) {
+      function Tree({ wide, expandSidebar, useSessionStatus, usePanelInfo, renderFactorySlot }) {
         const state = useSource(store), sessions = useSource(sessionSource), workspaces = useSource(workspaceSource);
         const statuses = useSessionStatus((value) => value);
         const panelActive = usePanelInfo((info) => info.activePanelId !== null);
@@ -843,7 +843,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const [searchOpen, setSearchOpen] = React.useState(false), [query, setQuery] = React.useState('');
         const [remote, setRemote] = React.useState({ query: '', items: [], hasMore: false });
         const searchRevision = useSource(searchSource), searchRef = React.useRef(null);
-        const rootRef = React.useRef(null);
+        const rootRef = React.useRef(null), pickerAnchor = React.useRef(null);
+        const [pickerOpen, setPickerOpen] = React.useState(false);
         const normalizedQuery = query.trim(), q = normalizedQuery.toLowerCase();
         React.useEffect(() => { if (searchRevision) { setSearchOpen(true); if (!wide) expandSidebar(); } }, [searchRevision]);
         React.useEffect(() => { if (searchOpen && wide) searchRef.current?.focus(); }, [searchOpen, searchRevision, wide]);
@@ -1007,14 +1008,31 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (reveal) rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify('session:' + reveal.id) + ']')?.scrollIntoView({ block: 'nearest' });
         }, [reveal]);
         // Jumping expands the workspace and every folder holding the session (persisted, like a manual expand), then scrolls to it.
-        function jump(id) {
+        function revealSession(id) {
           const group = groupOf(id);
           const keys = [workspaceKey(group.workspaceId), ...model.folderChain(state, id, group.workspaceId).map((folder) => 'folder:' + folder.id)];
-          try { change((previous) => keys.reduce((next, key) => next.expanded[key] === false ? model.setExpanded(next, key, true) : next, previous)); }
-          catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+          try {
+            change((previous) => keys.reduce((next, key) => next.expanded[key] === false ? model.setExpanded(next, key, true) : next, previous));
+            const rows = model.rowsForWorkspace(store.getSnapshot(), group.workspaceId, group.sessionIds.map((sessionId) => sessions.byId[sessionId]).filter(Boolean),
+              { archivedIds: [...archived], pinnedIds: [...pinned], showArchived: true });
+            const target = rows.find((row) => row.kind === 'session' && row.id === id);
+            if (!target) { setMessage(t('locateMissing')); return; }
+            const key = target.parentId === null ? 'root' : 'folder:' + target.parentId;
+            const count = rows.slice(0, rows.indexOf(target) + 1).filter((row) => row.kind === 'session' && row.parentId === target.parentId && !row.blank).length;
+            setLimits((previous) => ({ ...previous, [group.workspaceId]: { ...previous[group.workspaceId],
+              [key]: Math.max(previous[group.workspaceId]?.[key] || 5, count) } }));
+          }
+          catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); return; }
           setReveal({ id });
-          openFromSidebar(id);
         }
+        function jump(id) { revealSession(id); openFromSidebar(id); }
+        let current = Object.values(sessions.byId).find((row) => row.retainedBy?.mainView > 0);
+        const seen = new Set();
+        while (current?.origin === 'subagent' && current.parentId && !seen.has(current.id)) {
+          seen.add(current.id);
+          current = sessions.byId[current.parentId];
+        }
+        const currentId = !panelActive && current?.origin !== 'subagent' ? current?.id : undefined;
         // scope: dictionary key describing what the counts cover; folderId trims the location to paths below that folder.
         function activitySummary(counts, scope, { folderId = null, withWorkspace = false } = {}) {
           if (!counts || !(counts.pending || counts.running || counts.unread)) return null;
@@ -1153,6 +1171,14 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 iconButton(t('clearFilter'), 'CloseOutline', () => setTagFilter(null)))
               : t('workspace')),
             !searchOpen && !filterTag && activitySummary(activity.total, 'totalSummary', { withWorkspace: true }),
+            h('button', { type: 'button', className: 'dsmgr-icon-button', title: t('locateCurrent'), 'aria-label': t('locateCurrent'),
+              disabled: busy || !currentId, onClick: () => {
+                setQuery(''); setSearchOpen(false); setTagFilter(null);
+                if (archived.has(currentId)) setShowArchived(true);
+                revealSession(currentId);
+              } }, h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true },
+            h('circle', { cx: 8, cy: 8, r: 6 }), h('path', { d: 'M8 0.75v3.5M8 11.75v3.5M0.75 8h3.5M11.75 8h3.5' }))),
             !searchOpen && h(TagFilter, { tags, active: tagFilter, t, onPick: (id) => setTagFilter((current) => current === id ? null : id) }),
             searchOpen ? h('div', { className: 'dsmgr-search' }, icon('SearchOutline'),
               h('input', { ref: searchRef, type: 'text', value: query, maxLength: 500, 'aria-label': t('search'), placeholder: t('search'),
@@ -1162,9 +1188,14 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               iconButton(t('close'), 'CloseOutline', () => { setQuery(''); setSearchOpen(false); }))
               : iconButton(t('search'), 'SearchOutline', () => setSearchOpen(true)),
 
-            h(Actions, { label: t('more'), disabled: busy, items: [
+            h(Actions, { label: t('more'), disabled: busy, triggerRef: pickerAnchor, items: [
+              item('addWorkspace', t('addWorkspace'), 'ProjectAddOutline', () => setPickerOpen(true), !renderFactorySlot),
               item('archived', t(showArchived ? 'hideArchived' : 'archived'), 'ArchiveOutline', () => setShowArchived((shown) => !shown)),
-            ] })), 
+            ] }),
+            renderFactorySlot?.('workspace.picker', { open: pickerOpen, anchorRef: pickerAnchor,
+              selectedId: currentId ? groupOf(currentId).workspaceId || undefined : undefined,
+              onClose: () => setPickerOpen(false), onPick: (id) => { setPickerOpen(false); ctx.uiWorkspace.startSession(id, { clearPreviousDraft: false }); } },
+            { fallback: pickerOpen && h('span', { role: 'alert' }, t('pickerMissing')) })),
           h('div', { className: 'dsmgr-tree', role: 'tree', 'aria-label': t('title'), 'aria-multiselectable': true },
             (sessions.phase !== 'ready' || workspaces.phase !== 'ready') && h('div', { role: 'status', 'aria-label': t('loading') },
               [0, 1, 2].map((index) => h('div', { key: index, className: 'dsmgr-skeleton-row' }, h('span', { className: 'dsmgr-skeleton-dot' }),

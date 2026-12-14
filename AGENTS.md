@@ -71,6 +71,8 @@ npm pack --dry-run --json --ignore-scripts
 
 只在 `package.json` 改版本号。README 不记版本和变更历史，功能或行为变了才更新对应段落。
 
+版本号按语义化版本：新增功能升中版本，只修 bug 或做兼容适配升小版本，有不兼容改动才升大版本。
+
 包名是 `@yuxhangz/dsh-session-manager`（npm scope `yuxhangz`，GitHub 是 `XinAnzzZ`，两个账号不同是正常的）。下面三个名字必须一致，`build.cjs` 从 `package.json` 读 `name` 生成 loader id，所以只改 `package.json` 就不会漂：
 
 1. `package.json` 的 `name`

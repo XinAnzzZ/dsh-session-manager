@@ -18,7 +18,7 @@ const event = options => ({
 });
 
 // This harness runs hook state/effect lifetimes, not browser layout or React reconciliation.
-function renderer() {
+function renderer(calls = []) {
   const instances = new Map();
   let current, index;
   const pending = [];
@@ -61,7 +61,10 @@ function renderer() {
     }
     const host = { ...node, children: resolve(node.children, path + '.children') };
     host.props.ref && (host.props.ref.current = {
-      showModal() {}, close() {}, focus() {}, querySelectorAll() { return []; }, querySelector() { return null; },
+      showModal() {}, close() {}, focus() {}, querySelectorAll() { return []; }, querySelector(selector) {
+        return { getBoundingClientRect() { return { left: 0, bottom: 0 }; },
+          scrollIntoView(options) { calls.push(['scroll', selector, options]); } };
+      },
     });
     return [host];
   }
@@ -193,7 +196,7 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
     },
     effect(action) { const cleanup = action(); if (typeof cleanup === 'function') effects.push(cleanup); },
   };
-  const view = renderer();
+  const view = renderer(calls);
   let tree;
   const ui = new Proxy({
     Modal: props => view.React.createElement('native-modal', props, props.children, props.footer),
@@ -222,7 +225,8 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
     assert.ok(registered, 'Expected custom tree registration');
     tree = view.render(registered.component, { wide: true, expandSidebar() { calls.push(['expand']); },
       useSessionStatus: selector => { assert.equal(typeof selector, 'function'); return selector(new Map()); },
-      usePanelInfo: selector => { assert.equal(typeof selector, 'function'); return selector({ activePanelId: null }); }, ...props });
+      usePanelInfo: selector => { assert.equal(typeof selector, 'function'); return selector({ activePanelId: null }); },
+      renderFactorySlot: (name, owner, options) => view.React.createElement('native-factory', { name, ...owner, options }), ...props });
     return tree;
   }
   async function click(target, options) { assert.notEqual(target.props.disabled, true); target.props.onClick(event(options)); await flush(); }
@@ -275,6 +279,85 @@ test('activity counts jump to their sessions: one opens directly, several open a
   assert.deepEqual(JSON.parse(app.storage.raw).expanded, { 'folder:a': true, 'workspace:"w"': true });
   await app.click(count(header(), 'unread').props.anchor);
   assert.deepEqual(app.calls.at(-1), ['openSession', 'orphan']);
+});
+
+test('workspace menu uses the native workspace picker and preserves draft on selection', async t => {
+  const app = setup(t);
+  app.ctx.uiWorkspace.startSession = (id, options) => app.calls.push(['startSession', id, options]);
+  await app.click(button(app.render(), 'Add workspace…'));
+  let picker = nodes(app.render(), node => node.type === 'native-factory')[0];
+  assert.equal(picker.props.name, 'workspace.picker');
+  assert.equal(picker.props.open, true);
+  assert.ok(picker.props.anchorRef.current);
+  assert.equal(picker.props.selectedId, 'w');
+  assert.equal(picker.props.options.fallback.props.role, 'alert');
+  picker.props.onPick('new-workspace');
+  assert.deepEqual(app.calls.at(-1), ['startSession', 'new-workspace', { clearPreviousDraft: false }]);
+  picker = nodes(app.render(), node => node.type === 'native-factory')[0];
+  assert.equal(picker.props.open, false);
+});
+
+test('locate is the first header action, using a crosshair instead of a menu item', t => {
+  const app = setup(t);
+  const header = nodes(app.render(), node => node.type === 'header')[0];
+  const actions = nodes(header, node => node.type === 'button' && ['Locate current session', 'Filter by tag', 'Search sessions', 'More actions'].includes(node.props['aria-label']));
+  assert.deepEqual(actions.map(node => node.props['aria-label']), ['Locate current session', 'Filter by tag', 'Search sessions', 'More actions']);
+  const locate = actions[0];
+  assert.equal(nodes(locate, node => node.type === 'svg' && node.props['aria-hidden'] === true).length, 1);
+  const menu = nodes(header, node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'More actions')[0];
+  assert.equal(menu.props.items.some(item => item.id === 'locateCurrent'), false);
+});
+
+test('locate current clears filters, expands ancestors, and reveals a session beyond 50 without opening it', async t => {
+  const state = { ...fixtureState(), sessionFolders: { s1: 'a' }, expanded: { 'folder:a': false, 'workspace:"w"': false } };
+  for (let i = 0; i < 55; i++) state.sessionFolders['more' + i] = 'a';
+  const app = setup(t, { state });
+  app.sessions.value.byId.blank.retainedBy.mainView = 0;
+  app.sessions.value.byId.s1.retainedBy = { mainView: 1 };
+  for (let i = 0; i < 55; i++) {
+    const id = 'more' + i;
+    app.sessions.value.ids.push(id);
+    app.sessions.value.byId[id] = { id, title: id, updatedAt: 100 + i };
+    app.workspaces.value.items[0].sessionIds.push(id);
+  }
+  const tagFilter = nodes(app.render(), node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0];
+  tagFilter.props.onSelect('todo');
+  await app.click(button(app.render(), 'Search sessions'));
+  const input = nodes(app.render(), node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0];
+  input.props.onChange({ target: { value: 'not found' } });
+  await app.click(button(app.render(), 'Locate current session'));
+  const tree = app.render();
+  assert.ok(row(tree, 'session:s1'));
+  assert.deepEqual(JSON.parse(app.storage.raw).expanded, { 'folder:a': true, 'workspace:"w"': true });
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-filter-chip').length, 0);
+  assert.equal(app.calls.some(call => call[0] === 'openSession'), false);
+  assert.ok(app.calls.some(call => call[0] === 'scroll' && call[1].includes('session:s1')));
+  const scrolls = app.calls.filter(call => call[0] === 'scroll').length;
+  await app.click(button(tree, 'Locate current session'));
+  app.render();
+  assert.equal(app.calls.filter(call => call[0] === 'scroll').length, scrolls + 1);
+});
+
+test('locate is unavailable for a panel and resolves hidden subagent rows to their parent', async t => {
+  const app = setup(t);
+  app.sessions.value.byId.blank.retainedBy.mainView = 0;
+  app.sessions.value.ids.push('child');
+  app.sessions.value.byId.child = { id: 'child', origin: 'subagent', parentId: 's1', retainedBy: { mainView: 1 } };
+  let tree = app.render({ usePanelInfo: selector => selector({ activePanelId: 'settings' }) });
+  assert.equal(button(tree, 'Locate current session').props.disabled, true);
+  tree = app.render();
+  await app.click(button(tree, 'Locate current session'));
+  app.render();
+  assert.ok(app.calls.some(call => call[0] === 'scroll' && call[1].includes('session:s1')));
+});
+
+test('locate reports a current session absent from the list', async t => {
+  const app = setup(t);
+  app.sessions.value.byId.blank.retainedBy.mainView = 0;
+  app.sessions.value.byId.missing = { id: 'missing', retainedBy: { mainView: 1 } };
+  await app.click(button(app.render(), 'Locate current session'));
+  assert.match(text(app.render()), /Current session is not in the list/);
+  assert.equal(app.calls.some(call => call[0] === 'scroll'), false);
 });
 
 test('workspace rows and the header show the same summary, including ungrouped sessions in the header total', t => {
