@@ -108,7 +108,8 @@ function row(root, key) {
 }
 function source(value) {
   const listeners = new Set();
-  return { value, listeners, list: {
+  const set = next => { value = next; for (const listener of [...listeners]) listener(); };
+  return { value, listeners, set, list: {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     getSnapshot: () => value,
   } };
@@ -121,7 +122,7 @@ function fixtureState() {
 }
 
 function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compatible = true, mode = null,
-  legacyArchive = true, uiArchive = true } = {}) {
+  legacyArchive = true, uiArchive = true, contextMenus = false, workspaceActions = false } = {}) {
   const previousWindow = global.window;
   const previousError = console.error, previousWarn = console.warn;
   const errors = [], warnings = [], calls = [], effects = [], windowListeners = new Map();
@@ -157,8 +158,17 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
   sessions.search = async (query, signal) => { calls.push(['searchContent', query, signal]); return { ok: true, value: { items: [], hasMore: false } }; };
   const shortcuts = source({ searchRequest: 0 });
   const requestSearch = () => { calls.push(['search']); shortcuts.value.searchRequest++; for (const listener of shortcuts.listeners) listener(); };
+  const workspaceActionRequest = source(null);
   const native = { options: { priority: 0 }, inject: () => ({ requestSessionRename: (...args) => calls.push(['rename', ...args]),
-    requestSearch, hooks: { workspaceShortcuts: shortcuts.list } }) };
+    requestSearch, hooks: { workspaceShortcuts: shortcuts.list },
+    ...(workspaceActions ? {
+      renameWorkspace: async (id, title) => calls.push(['renameWorkspace', id, title]),
+      deleteWorkspace: async id => { calls.push(['deleteWorkspace', id]);
+        workspaces.value.items = workspaces.value.items.filter(row => row.workspaceId !== id);
+        for (const listener of workspaces.listeners) listener(); },
+      settleWorkspaceAction: () => calls.push(['settleWorkspaceAction']),
+      hooks: { workspaceShortcuts: shortcuts.list, workspaceActionRequest: workspaceActionRequest.list },
+    } : {}) }) };
   const archive = { options: { id: 'archive' }, inject: () => ({ archiveSession: id => calls.push(['archive-native', id]) }) };
   const entries = new Map([[WORKSPACES, compatible ? [native] : []], [legacyArchive ? MENU : ROW_ACTION, [archive]]]);
   const subscriptions = new Map();
@@ -166,6 +176,7 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
   const slots = {
     inject: (key, action) => action(),
     entries: key => entries.get(key) || [],
+    entriesOfSlot: key => entries.get(key) || [],
     subscribe(key, listener) {
       if (!subscriptions.has(key)) subscriptions.set(key, new Set());
       subscriptions.get(key).add(listener);
@@ -189,7 +200,22 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
     calls.push(['openWorkspace', workspaceId]); beforeOpen('created');
   };
   let dictionaries;
+  const menuContributions = [];
+  const menuService = contextMenus ? {
+    registeredKinds: source(['workspace', 'session', 'dsmgr-folder']).list,
+    register(contribution) {
+      menuContributions.push(contribution);
+      return () => { const index = menuContributions.indexOf(contribution); if (index >= 0) menuContributions.splice(index, 1); };
+    },
+  } : undefined;
+  const menuBindings = contextMenus ? {
+    getTriggerProps(target, handlers = {}, opener) {
+      return { ...handlers, onContextMenu(event) { event.preventDefault(); event.stopPropagation();
+        calls.push(['openMenu', target, opener, event.clientX, event.clientY]); } };
+    },
+  } : undefined;
   const ctx = { slots, sessions, workspaces, uiWorkspace,
+    ...(menuService ? { get: name => name === 'contextMenus' ? menuService : undefined } : {}),
     locale: {
       register(namespace, value) { dictionaries = value; calls.push(['locale', namespace]); return () => calls.push(['locale-dispose', namespace]); },
       bind: () => (key, values = {}) => dictionaries.en[key]?.replace(/\{(\w+)\}/g, (_, name) => values[name]),
@@ -226,13 +252,16 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
     tree = view.render(registered.component, { wide: true, expandSidebar() { calls.push(['expand']); },
       useSessionStatus: selector => { assert.equal(typeof selector, 'function'); return selector(new Map()); },
       usePanelInfo: selector => { assert.equal(typeof selector, 'function'); return selector({ activePanelId: null }); },
-      renderFactorySlot: (name, owner, options) => view.React.createElement('native-factory', { name, ...owner, options }), ...props });
+      renderFactorySlot: (name, owner, options) => view.React.createElement('native-factory', { name, ...owner, options }),
+      ...(menuBindings ? { useContextMenu: () => menuBindings } : {}), ...props });
     return tree;
   }
   async function click(target, options) { assert.notEqual(target.props.disabled, true); target.props.onClick(event(options)); await flush(); }
   const cleanup = () => { view.unmount(); while (effects.length) effects.pop()(); };
   t.after(() => { cleanup(); global.window = previousWindow; global.document = previousDocument; console.error = previousError; console.warn = previousWarn; });
   return { plugin, ctx, slots, entries, native, archive, calls, errors, warnings, storage, subscriptions, sessions, workspaces,
+    workspaceActionRequest, menuContributions, menuService, menuBindings,
+    setWorkspaceAction: value => workspaceActionRequest.set(value),
     windowListeners, render, click, emit, cleanup, renderSettings: () => view.render(entries.get('settings.section')[0].component, {}), renderToggle: () => nodes(view.render(entries.get('settings.section')[0].component, {}), node => node.type === 'native-switch')[0], get tree() { return tree; } };
 }
 
@@ -1152,4 +1181,147 @@ test('dropping into a collapsed folder opens it, and an open target is left alon
   saved = JSON.parse(app.storage.raw);
   assert.equal(saved.sessionFolders.s1, 'a');
   assert.equal(app.storage.writes, writes + 1);
+});
+
+test('native context menus: contributions register, row triggers and the native More button target them, plugin actions run', async t => {
+  const app = setup(t, { contextMenus: true });
+  const tree = app.render();
+  assert.deepEqual(app.menuContributions.map(c => c.id).sort(), [
+    'dsmgr.folder.delete', 'dsmgr.folder.newFolder', 'dsmgr.folder.newSession', 'dsmgr.folder.rename',
+    'dsmgr.session.tags', 'dsmgr.workspace.newFolder', 'dsmgr.workspace.newSession',
+  ]);
+  const byId = id => app.menuContributions.find(c => c.id === id);
+  assert.equal(byId('dsmgr.workspace.newFolder').target, 'workspace');
+  assert.equal(byId('dsmgr.workspace.newSession').order, 20);
+  const folderTarget = byId('dsmgr.folder.newFolder').resolve({ folderId: 'a', workspaceId: 'w', displayTitle: 'Alpha' });
+  assert.equal(folderTarget.length, 1);
+  assert.equal(folderTarget[0].label, 'New folder');
+  assert.equal(byId('dsmgr.folder.delete').resolve({ folderId: 'a', workspaceId: 'w', displayTitle: 'Alpha' })[0].danger, true);
+  // Native session tags contribution only appears for live, non-archived rows.
+  assert.equal(byId('dsmgr.session.tags').resolve({ sessionId: 'archived', displayTitle: 'Old' }).length, 0);
+  assert.equal(byId('dsmgr.session.tags').resolve({ sessionId: 's1', displayTitle: 'First' }).length, 1);
+
+  // Folder and session rows open the shared menu via useContextMenu; the More button uses the native factory.
+  row(tree, 'folder:a').props.onContextMenu(event({ clientX: 30, clientY: 40 }));
+  assert.deepEqual(app.calls.find(call => call[0] === 'openMenu'), ['openMenu',
+    { kind: 'dsmgr-folder', value: { folderId: 'a', workspaceId: 'w', displayTitle: 'Alpha' } }, 'dsmgr:folder:a', 30, 40]);
+  row(tree, 'session:s1').props.onContextMenu(event({ clientX: 5, clientY: 6 }));
+  assert.deepEqual(app.calls.at(-1), ['openMenu',
+    { kind: 'session', value: { sessionId: 's1', displayTitle: 'First' } }, 'dsmgr:session:s1', 5, 6]);
+  const factory = nodes(row(tree, 'session:s1'), node => node.type === 'native-factory')[0];
+  assert.equal(factory.props.name, 'contextMenu.button');
+  assert.equal(factory.props.target.kind, 'session');
+  assert.equal(factory.props.size, 'row');
+
+  // Running a folder rename contribution opens the plugin's own dialog.
+  byId('dsmgr.folder.rename').resolve({ folderId: 'a', workspaceId: 'w', displayTitle: 'Alpha' })[0].run();
+  let modal = nodes(app.render(), node => node.type === 'native-modal')[0];
+  assert.equal(modal.props.title, 'Rename');
+  modal.props.onClose();
+  // Running workspace new folder opens the create dialog.
+  byId('dsmgr.workspace.newFolder').resolve({ workspaceId: 'w' })[0].run();
+  modal = nodes(app.render(), node => node.type === 'native-modal')[0];
+  assert.equal(modal.props.title, 'New folder');
+  modal.props.onClose();
+  // Running session tags opens the tag checklist.
+  byId('dsmgr.session.tags').resolve({ sessionId: 's1', displayTitle: 'First' })[0].run();
+  const tagMenu = nodes(app.render(), node => node.type === 'native-menu' && node.props.anchor === null)[0];
+  assert.deepEqual(tagMenu.props.items.filter(item => item.id && !item.type).map(item => item.id).slice(0, 2), ['todo', 'revisit']);
+  tagMenu.props.onClose();
+});
+
+test('native workspace actions: the tree hosts the rename and delete dialogs requested by native menus', async t => {
+  const app = setup(t, { workspaceActions: true });
+  app.workspaces.value.items.push({ workspaceId: 'w2', path: 'E:/other', title: 'Other', sessionIds: [] });
+  app.setWorkspaceAction({ action: 'rename', workspaceId: 'w', displayTitle: 'Work', storedTitle: 'Work' });
+  let tree = app.render();
+  let modal = nodes(tree, node => node.type === 'native-modal')[0];
+  assert.equal(modal.props.title, 'Rename workspace');
+  let input = nodes(modal, node => node.type === 'input')[0];
+  assert.equal(input.props.value, 'Work');
+  const save = () => nodes(modal, node => node.type === 'button' && text(node) === 'Rename')[0];
+  assert.equal(save().props.disabled, true);
+  // Duplicate names are blocked with an alert, distinct names are saved and settled.
+  input.props.onChange({ target: { value: 'Other' } });
+  tree = app.render();
+  modal = nodes(tree, node => node.type === 'native-modal')[0];
+  assert.ok(nodes(modal, node => node.props.role === 'alert').some(node => text(node).includes('Other')));
+  input = nodes(modal, node => node.type === 'input')[0];
+  input.props.onChange({ target: { value: 'Renamed' } });
+  tree = app.render();
+  modal = nodes(tree, node => node.type === 'native-modal')[0];
+  await app.click(nodes(modal, node => node.type === 'button' && text(node) === 'Rename')[0]);
+  assert.deepEqual(app.calls.find(call => call[0] === 'renameWorkspace'), ['renameWorkspace', 'w', 'Renamed']);
+  assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, 1);
+
+  app.setWorkspaceAction({ action: 'delete', workspaceId: 'w', displayTitle: 'Work', storedTitle: 'Work' });
+  tree = app.render();
+  modal = nodes(tree, node => node.type === 'native-modal')[0];
+  assert.equal(modal.props.title, 'Delete workspace');
+  assert.match(text(modal), /Work/);
+  await app.click(nodes(modal, node => node.type === 'button' && text(node) === 'Delete workspace')[0]);
+  assert.deepEqual(app.calls.find(call => call[0] === 'deleteWorkspace'), ['deleteWorkspace', 'w']);
+  // The dialog stays open until the list projection drops the deleted Workspace, then settles.
+  assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, 1);
+  tree = app.render();
+  assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, 2);
+});
+
+test('native session row slots render alongside rows with bound injected hooks, locale and fallback quick actions', async t => {
+  const app = setup(t, { legacyArchive: false });
+  const archived = source(new Set(['s2']));
+  const actionEntry = {
+    options: { id: 'test-action', order: 50 }, locale: 'workspace',
+    inject: () => ({ hooks: { archived: archived.list }, mute: id => app.calls.push(['mute', id]) }),
+    component: props => ({ type: 'test-native-row-action', props: {
+      sessionId: props.sessionId, displayTitle: props.displayTitle, archived: props.useArchived(set => set.has(props.sessionId)),
+      hasT: typeof props.t === 'function', mute: props.mute } }),
+  };
+  const leadingEntry = {
+    options: { id: 'test-leading', order: 20 },
+    component: props => ({ type: 'test-native-leading', props: { sessionId: props.sessionId } }),
+  };
+  const trailingEntry = {
+    options: { id: 'test-trailing', order: 10 },
+    component: props => ({ type: 'test-native-trailing', props: { sessionId: props.sessionId } }),
+  };
+  const hoverEntry = {
+    options: { id: 'test-hover', order: 10 },
+    inject: () => ({ label: 'Hover extra' }),
+    component: props => ({ type: 'test-native-hover', props: { sessionId: props.sessionId, label: props.label } }),
+  };
+  app.entries.set(ROW_ACTION, [...app.entries.get(ROW_ACTION), actionEntry]);
+  app.entries.set('sidebar.session.row.leading', [leadingEntry]);
+  app.entries.set('sidebar.session.row.trailing', [trailingEntry]);
+  app.entries.set('sidebar.session.row.hover', [hoverEntry]);
+  const tree = app.render();
+  const s1 = row(tree, 'session:s1');
+  const action = nodes(s1, node => node.type === 'test-native-row-action')[0];
+  assert.equal(action.props.sessionId, 's1');
+  assert.equal(action.props.displayTitle, 'First');
+  assert.equal(action.props.archived, false);
+  assert.equal(action.props.hasT, true);
+  action.props.mute('s1');
+  assert.deepEqual(app.calls.at(-1), ['mute', 's1']);
+  assert.equal(nodes(s1, node => node.type === 'test-native-leading').length, 1);
+  assert.equal(nodes(s1, node => node.type === 'test-native-trailing' && node.props.sessionId === 's1').length, 1);
+  assert.ok(nodes(s1, node => node.props.className === 'dsmgr-native-trailing').length);
+  // The native row.action entries replace the plugin's duplicate quick archive button.
+  assert.equal(nodes(s1, node => node.type === 'button' && node.props['aria-label'] === 'Archive').length, 0);
+  // Hover card section is rendered inside the card (raw content slot node until the card resolves it).
+  const card = nodes(tree, node => node.type === 'native-hovercard' && node.props.anchor?.props['data-dsm-key'] === 'session:s1')[0];
+  const hoverNodes = card.props.content.children.at(-1);
+  assert.equal(Array.isArray(hoverNodes), true);
+  assert.equal(hoverNodes[0].props.entry, hoverEntry);
+  assert.equal(hoverNodes[0].props.owner.sessionId, 's1');
+  assert.equal(hoverNodes[0].props.standard.useContextMenu, app.menuBindings);
+  // Leading slot yields to the plugin's status dot while the session is running.
+  const statuses = new Map([['s1', { running: true }]]);
+  const busyTree = app.render({ useSessionStatus: selector => selector(statuses) });
+  assert.equal(nodes(row(busyTree, 'session:s1'), node => node.type === 'test-native-leading').length, 0);
+  // Archived and blank rows omit row action entries.
+  await app.click(button(app.render(), 'Archived'));
+  const archivedTree = app.render();
+  assert.equal(nodes(row(archivedTree, 'session:archived'), node => node.type === 'test-native-row-action').length, 1);
+  assert.equal(nodes(row(archivedTree, 'session:blank'), node => node.type === 'test-native-row-action').length, 0);
 });

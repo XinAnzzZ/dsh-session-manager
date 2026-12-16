@@ -574,6 +574,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       showMore: '展开其余 {n} 个会话', collapse: '收起会话', restored: '已恢复到原位置',
       'time.now': '刚刚', 'time.minutes': '{n}分钟', 'time.hours': '{n}小时', 'time.days': '{n}天', 'time.months': '{n}个月', 'time.years': '{n}年',
       failed: '操作失败', close: '关闭', selected: '已选择', workspace: '工作区',
+      renameWorkspace: '重命名工作区', deleteWorkspace: '删除工作区', workspaceName: '工作区名称',
+      workspaceDeleteMessage: '将把“{name}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。',
+      workspaceConflict: '已存在名为“{name}”的工作区。',
       treeView: '使用树状列表', viewDescription: '关闭后使用原生列表，文件夹分组数据保留。', running: '运行中', pending: '等待处理', unread: '完成未读',
       folderColors: '文件夹颜色', folderColorsDescription: '从左到右对应第 1、2、3 级，更深层级循环使用。默认颜色随深浅色主题调整，自定义后两种主题使用同一颜色。',
       level: '第 {n} 级', resetColors: '恢复默认', jump: '{label} {n} 个，查看',
@@ -601,6 +604,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       showMore: 'Show {n} more sessions', collapse: 'Collapse sessions', restored: 'Restored to original location',
       'time.now': 'Now', 'time.minutes': '{n}m', 'time.hours': '{n}h', 'time.days': '{n}d', 'time.months': '{n}mo', 'time.years': '{n}y',
       failed: 'Operation failed', close: 'Close', selected: 'Selected', workspace: 'Workspace',
+      renameWorkspace: 'Rename workspace', deleteWorkspace: 'Delete workspace', workspaceName: 'Workspace name',
+      workspaceDeleteMessage: 'This removes “{name}” from the workspace list. The folder and session logs will be kept. Its sessions will appear under Ungrouped.',
+      workspaceConflict: 'A workspace named “{name}” already exists.',
       treeView: 'Use tree view', viewDescription: 'Turn off to use the native list. Folder assignments are retained.', running: 'Running', pending: 'Needs attention', unread: 'Unread completion',
       folderColors: 'Folder colors', folderColorsDescription: 'Levels 1, 2 and 3 from left to right; deeper levels repeat the cycle. Defaults adapt to light and dark themes; a custom color applies to both.',
       level: 'Level {n}', resetColors: 'Reset', jump: '{label}: {n}, show',
@@ -616,6 +622,64 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   const workspaceKey = (id) => 'workspace:' + JSON.stringify(id);
   function useSource(source) {
     return React.useSyncExternalStore(source.subscribe, source.getSnapshot);
+  }
+  // Native row slots are declared by ui-workspace, so this tree cannot reach them through its own renderSlot.
+  // Read their winning entries from the slot ledger and bind the same standard + injected props the renderer supplies.
+  const nativeEntryFaces = new WeakMap(), nativeEntryKeys = new WeakMap(), nativeSourceHooks = new WeakMap();
+  let nextNativeEntryKey = 0;
+  function nativeEntryKey(entry) {
+    let key = nativeEntryKeys.get(entry);
+    if (key === undefined) { key = ++nextNativeEntryKey; nativeEntryKeys.set(entry, key); }
+    return 'native:' + key;
+  }
+  function nativeSourceHook(source) {
+    let hook = nativeSourceHooks.get(source);
+    if (!hook) {
+      const subscribe = (listener) => source.subscribe(listener);
+      const getSnapshot = () => source.getSnapshot();
+      hook = (selector) => {
+        const snapshot = React.useSyncExternalStore(subscribe, getSnapshot);
+        return typeof selector === 'function' ? selector(snapshot) : snapshot;
+      };
+      nativeSourceHooks.set(source, hook);
+    }
+    return hook;
+  }
+  const nativeEmptySource = { subscribe: () => () => {}, getSnapshot: () => undefined };
+  function nativeKeyedHook(resolve) {
+    return (keyOrSelector, second) => {
+      const keyed = typeof keyOrSelector === 'string', selector = keyed ? (typeof second === 'string' ? undefined : second) : keyOrSelector;
+      const source = keyed ? resolve(keyOrSelector, typeof second === 'string' ? second : undefined) : undefined;
+      return nativeSourceHook(source || nativeEmptySource)(selector || ((value) => value));
+    };
+  }
+  const NativeSlotBoundary = React.Component ? class extends React.Component {
+    constructor(props) { super(props); this.state = { failed: false }; }
+    static getDerivedStateFromError() { return { failed: true }; }
+    componentDidCatch(error) { console.error('DSH Session Manager:', error); }
+    render() { return this.state.failed ? null : this.props.children; }
+  } : null;
+  function NativeEntry({ entry, owner, standard, t }) {
+    let face = nativeEntryFaces.get(entry);
+    if (!face) {
+      try { face = typeof entry.inject === 'function' ? entry.inject() : {}; }
+      catch (error) { console.error('DSH Session Manager:', error); face = {}; }
+      nativeEntryFaces.set(entry, face);
+    }
+    const props = { ...standard };
+    if (t) props.t = t;
+    if (face && typeof face === 'object') {
+      const { hooks, keyedHooks, ...rest } = face;
+      Object.assign(props, rest);
+      if (hooks) for (const [name, source] of Object.entries(hooks)) {
+        if (source && typeof source.subscribe === 'function' && typeof source.getSnapshot === 'function')
+          props['use' + name[0].toUpperCase() + name.slice(1)] = nativeSourceHook(source);
+      }
+      if (keyedHooks) for (const [name, resolve] of Object.entries(keyedHooks)) {
+        if (typeof resolve === 'function') props['use' + name[0].toUpperCase() + name.slice(1)] = nativeKeyedHook(resolve);
+      }
+    }
+    return h(entry.component, { ...props, ...owner });
   }
   const icon = (name, props) => h(ui['Icon' + name + 'Regular'], { size: 16, ...props });
   // No crosshair artwork ships with the client primitives; this matches their 16px / 1px stroke geometry.
@@ -719,6 +783,53 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       onChange: (event) => { setName(event.target.value); setError(''); }, onKeyDown: (event) => {
         if (event.key === 'Enter' && (event.nativeEvent?.isComposing || event.keyCode === 229)) event.preventDefault();
       } })), error && h('p', { className: 'dsmgr-name-error', role: 'alert' }, error));
+  }
+  // Native workspace menu actions ask the hidden WorkspaceBrowser to open its dialogs; render them here instead.
+  function WorkspaceDialog({ request, workspaces, rename, remove, settle, t }) {
+    const [draft, setDraft] = React.useState(request.displayTitle);
+    const [busy, setBusy] = React.useState(false), [error, setError] = React.useState('');
+    const [deleteCommittedId, setDeleteCommittedId] = React.useState(null);
+    React.useEffect(() => {
+      // Keep the confirm pending until the list projection no longer contains the removed Workspace,
+      // like the native dialog; settling earlier leaves one stale frame behind.
+      if (deleteCommittedId === null || workspaces.some((row) => row.workspaceId === deleteCommittedId)) return;
+      setBusy(false); setDeleteCommittedId(null); settle?.();
+    }, [deleteCommittedId, workspaces]);
+    const close = () => { if (!busy) settle?.(); };
+    const run = (action) => {
+      if (busy) return;
+      setBusy(true); setError('');
+      Promise.resolve().then(action).then(() => { setBusy(false); settle?.(); }).catch((reason) => {
+        setBusy(false); setError(reason instanceof Error ? reason.message : String(reason));
+      });
+    };
+    const removeWorkspace = () => {
+      if (busy) return;
+      setBusy(true); setError('');
+      Promise.resolve().then(() => remove(request.workspaceId)).then(() => setDeleteCommittedId(request.workspaceId)).catch((reason) => {
+        setBusy(false); setError(reason instanceof Error ? reason.message : String(reason));
+      });
+    };
+    if (request.action === 'rename') {
+      const name = draft.trim();
+      const duplicate = name !== '' && workspaces.some((row) => row.workspaceId !== request.workspaceId && row.title === name);
+      const blocked = busy || name === '' || name === request.storedTitle || duplicate;
+      const submit = () => { if (!blocked) run(() => rename(request.workspaceId, name)); };
+      return h(Dialog, { title: t('renameWorkspace'), closeLabel: t('close'), onClose: close, footer: [
+        h(ui.Button, { key: 'cancel', variant: 'outline', type: 'button', disabled: busy, onClick: close }, t('cancel')),
+        h(ui.Button, { key: 'save', variant: 'primary', type: 'button', disabled: blocked, onClick: submit }, t('rename')),
+      ] }, h(ui.Input, { className: 'dsmgr-name-input', 'aria-label': t('workspaceName'), 'data-modal-autofocus': true,
+        value: draft, disabled: busy, onFocus: (event) => event.target.select(),
+        onChange: (event) => { setDraft(event.target.value); setError(''); },
+        onKeyDown: (event) => { if (event.key === 'Enter' && !(event.nativeEvent?.isComposing || event.keyCode === 229)) { event.preventDefault(); submit(); } },
+      }), (duplicate || error) && h('p', { className: 'dsmgr-name-error', role: 'alert' }, error || t('workspaceConflict', { name })));
+    }
+    return h(Dialog, { title: t('deleteWorkspace'), closeLabel: t('close'), onClose: close, footer: [
+      h(ui.Button, { key: 'cancel', variant: 'outline', type: 'button', disabled: busy, onClick: close }, t('cancel')),
+      h(ui.Button, { key: 'delete', variant: 'primary', type: 'button', className: 'dsmgr-delete-danger', disabled: busy,
+        onClick: removeWorkspace }, t('deleteWorkspace')),
+    ] }, h('p', { className: 'dsmgr-delete-message' }, t('workspaceDeleteMessage', { name: request.displayTitle })),
+    error && h('p', { className: 'dsmgr-name-error', role: 'alert' }, error));
   }
   const tagDot = (tag) => h('span', { key: tag.id, className: 'dsmgr-tag-dot', style: { background: tag.color } });
   const tagLabel = (tag, count) => h('span', { className: 'dsmgr-tag-item' }, tagDot(tag), tag.name,
@@ -828,10 +939,48 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           ? ctx.uiWorkspace.archiveSession.bind(ctx.uiWorkspace) : undefined);
         if (typeof face?.requestSessionRename !== 'function' || typeof archive !== 'function'
           || typeof ctx.sessions.create !== 'function' || typeof ctx.uiWorkspace.openSession !== 'function') return null;
-        return { rename: face.requestSessionRename, archive };
+        return { rename: face.requestSessionRename, archive,
+          renameWorkspace: face.renameWorkspace, deleteWorkspace: face.deleteWorkspace,
+          settleWorkspaceAction: face.settleWorkspaceAction,
+          workspaceActionRequest: face?.hooks?.workspaceActionRequest };
       }
-      function Tree({ wide, expandSidebar, useSessionStatus, usePanelInfo, renderFactorySlot }) {
+      // Native context-menu workspace actions open the hidden WorkspaceBrowser's dialog; host it here instead.
+      function NativeWorkspaceAction({ source, workspaces, rename, remove, settle, t }) {
+        const request = useSource(source);
+        if (!request) return null;
+        return h(WorkspaceDialog, { key: request.action + '/' + request.workspaceId, request, workspaces, rename, remove, settle, t });
+      }
+      function Tree(props) {
+        const { wide, expandSidebar, useSessionStatus, usePanelInfo, renderFactorySlot, useContextMenu } = props;
+        // Native row entries receive the root standard props the renderer supplied to this slot, without the plugin's own t.
+        const standard = { ...props };
+        delete standard.t;
         const state = useSource(store), sessions = useSource(sessionSource), workspaces = useSource(workspaceSource);
+        const menu = typeof useContextMenu === 'function' ? useContextMenu() : null;
+        const menuActions = React.useRef(null);
+        const [, setNativeSlotsVersion] = React.useState(0);
+        React.useEffect(() => {
+          const slots = ctx.slots;
+          if (typeof slots?.subscribe !== 'function') return;
+          const changed = () => setNativeSlotsVersion((value) => value + 1);
+          const names = ['sidebar.workspaces.session.row.action', 'sidebar.session.row.leading', 'sidebar.session.row.trailing', 'sidebar.session.row.hover'];
+          const disposers = names.map((name) => slots.subscribe(name, changed));
+          return () => { for (const dispose of disposers) dispose(); };
+        }, []);
+        const nativeSlot = (name, owner) => {
+          const slots = ctx.slots;
+          if (typeof slots?.entriesOfSlot !== 'function') return null;
+          let entries;
+          try { entries = [...slots.entriesOfSlot(name)]; } catch (error) { report(error); return null; }
+          entries = entries.filter((entry) => entry?.component !== undefined && entry?.component !== null);
+          if (!entries.length) return null;
+          entries.sort((a, b) => (a.options?.order ?? 0) - (b.options?.order ?? 0));
+          return entries.map((entry) => {
+            const key = nativeEntryKey(entry);
+            const props = { entry, owner, standard, t: entry.locale ? ctx.locale.bind(entry.locale) : undefined };
+            return NativeSlotBoundary ? h(NativeSlotBoundary, { key }, h(NativeEntry, props)) : h(NativeEntry, { key, ...props });
+          });
+        };
         const statuses = useSessionStatus((value) => value);
         const panelActive = usePanelInfo((info) => info.activePanelId !== null);
         const [selection, setSelection] = React.useState({ selection: [], anchor: null });
@@ -850,6 +999,60 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const rootRef = React.useRef(null), pickerAnchor = React.useRef(null);
         const [pickerOpen, setPickerOpen] = React.useState(false);
         const normalizedQuery = query.trim(), q = normalizedQuery.toLowerCase();
+        // Native context menus are contributed while this tree is mounted; the old shell keeps its own Actions menu.
+        React.useEffect(() => {
+          if (!menu) return;
+          const contextMenus = ctx.get?.('contextMenus');
+          if (!contextMenus || typeof contextMenus.register !== 'function') return;
+          const handlers = () => menuActions.current;
+          const contributions = [
+            { id: 'dsmgr.workspace.newFolder', target: 'workspace', order: 10,
+              resolve: ({ workspaceId }) => workspaceId ? [{
+                id: 'newFolder', label: t('folder'),
+                run: () => handlers()?.newFolder(workspaceId, null),
+              }] : [] },
+            { id: 'dsmgr.workspace.newSession', target: 'workspace', order: 20,
+              resolve: ({ workspaceId }) => workspaceId ? [{
+                id: 'newSession', label: t('session'),
+                run: () => handlers()?.newSession(workspaceId, null),
+              }] : [] },
+            { id: 'dsmgr.session.tags', target: 'session', order: 350,
+              resolve: ({ sessionId }) => {
+                const row = handlers()?.sessionRow(sessionId);
+                return row && !row.blank && !row.archived ? [{
+                  id: 'tags', label: t('tagsMenu'),
+                  run: () => handlers()?.openTags(sessionId),
+                }] : [];
+              } },
+            { id: 'dsmgr.folder.newFolder', target: 'dsmgr-folder', order: 10,
+              resolve: ({ workspaceId, folderId }) => [{
+                id: 'newFolder', label: t('folder'),
+                run: () => handlers()?.newFolder(workspaceId, folderId),
+              }] },
+            { id: 'dsmgr.folder.newSession', target: 'dsmgr-folder', order: 20,
+              resolve: ({ workspaceId, folderId }) => [{
+                id: 'newSession', label: t('session'),
+                run: () => handlers()?.newSession(workspaceId, folderId),
+              }] },
+            { id: 'dsmgr.folder.rename', target: 'dsmgr-folder', order: 100,
+              resolve: ({ folderId, displayTitle }) => [{
+                id: 'rename', label: t('rename'), icon: { key: 'workspace.rename' },
+                run: () => handlers()?.renameFolder(folderId, displayTitle),
+              }] },
+            { id: 'dsmgr.folder.delete', target: 'dsmgr-folder', order: 300,
+              resolve: ({ folderId, displayTitle }) => [{
+                id: 'delete', label: t('remove'), icon: { key: 'workspace.delete' },
+                danger: true, separatorBefore: true,
+                run: () => handlers()?.deleteFolder(folderId, displayTitle),
+              }] },
+          ];
+          const disposers = [];
+          for (const contribution of contributions) {
+            try { disposers.push(contextMenus.register(contribution)); }
+            catch (error) { report(error); }
+          }
+          return () => { for (const dispose of disposers) dispose(); };
+        }, [menu]);
         React.useEffect(() => { if (searchRevision) { setSearchOpen(true); if (!wide) expandSidebar(); } }, [searchRevision]);
         React.useEffect(() => { if (searchOpen && wide) searchRef.current?.focus(); }, [searchOpen, searchRevision, wide]);
         React.useEffect(() => {
@@ -990,6 +1193,16 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           const anchor = point ? { x: point.x, y: point.y } : r && { x: r.left, y: r.bottom };
           setTagMenu({ ids, point: anchor ?? { x: 0, y: 0 } });
         }
+        // Native context-menu contributions resolve callbacks from here; the ref stays current across renders.
+        const findRow = (predicate) => visible.find(predicate) || groupsWithRows.flatMap((group) => group.rows).find(predicate);
+        menuActions.current = {
+          newFolder: (workspaceId, parentId) => setDialog({ type: 'create', workspaceId, parentId }),
+          newSession: (workspaceId, folderId) => { safe(() => newSession(workspaceId, folderId))(); },
+          sessionRow: (id) => findRow((row) => row.kind === 'session' && row.id === id),
+          openTags: (id) => { const row = findRow((row) => row.kind === 'session' && row.id === id); if (row) openTags(row); },
+          renameFolder: (id) => { const row = findRow((row) => row.kind === 'folder' && row.id === id); if (row) rename(row); },
+          deleteFolder: (id) => { const row = findRow((row) => row.kind === 'folder' && row.id === id); if (row) setDialog({ type: 'delete', row }); },
+        };
         // Another shell changed the folders (conflict or refresh), or a write failed and the store reverts to the host copy.
         React.useEffect(() => storage.subscribe((key, failure) => {
           if (key !== KEY) return;
@@ -1069,6 +1282,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             })) }, row.hidden ? t('showMore', { n: row.hidden }) : t('collapse'));
           const key = keyOf(row), folder = row.kind === 'folder', expanded = state.expanded['folder:' + row.id] !== false;
           const status = statuses.get(row.id);
+          // Shared native context-menu target; folder rows use a plugin-owned kind, sessions reuse the native kind.
+          const menuTarget = folder
+            ? { kind: 'dsmgr-folder', value: { folderId: row.id, workspaceId: row.workspaceId, displayTitle: row.name } }
+            : row.blank ? undefined
+              : { kind: 'session', value: { sessionId: row.id, displayTitle: row.displayTitle || row.title || t('session') } };
           const { state: sessionState, runningChildren } = model.sessionActivity(row, statuses, sessions);
           const running = sessionState === 'running';
           const statusLabel = [status?.pendingInteraction ? t('pending') + ': ' + status.pendingInteraction.kind
@@ -1079,6 +1297,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           const timeText = time && t('time.' + time.unit, { n: time.n });
           const rowTags = folder ? [] : sessionTags(row.id);
           const restoreSession = safe(async () => { await ctx.uiWorkspace.unarchiveSession(row.id); setMessage(t('restored')); });
+          // Native session row extension slots: same owner shares and idle-only leading rule as ui-workspace's row.
+          const rowActions = !folder && !row.blank
+            ? nativeSlot('sidebar.workspaces.session.row.action', { sessionId: row.id, displayTitle: title }) : null;
+          const hasNativeRowActions = Array.isArray(rowActions) && rowActions.length > 0;
+          const rowTrailing = !folder && !row.blank
+            ? nativeSlot('sidebar.session.row.trailing', { sessionId: row.id }) : null;
           // A lone click selects too; only a real multi-selection gets its own fill, the current session keeps the hover fill.
           const element = h('div', { key, role: 'treeitem', tabIndex: 0, className: 'dsmgr-row' + (chosen.size > 1 && chosen.has(key) ? ' dsmgr-selected' : ''),
             'data-dsm-key': key, 'aria-level': row.depth + 2, 'aria-selected': chosen.has(key),
@@ -1089,12 +1313,14 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             style: { paddingLeft: 8 + 20 * (row.depth + (folder ? 1 : 0)) },
             'data-kind': row.kind, 'data-archived': !folder && row.archived || undefined,
             ...dropProps(key, row.workspaceId, folder ? { folderId: row.id } : { sessionParent: row.parentId }),
-            // Right-click opens the row's own menu at the cursor, like the More actions button; drafts have no actions.
-            onContextMenu: (event) => {
-              if (!folder && row.blank) return;
-              event.preventDefault(); event.stopPropagation();
-              setMenuAt({ key, x: event.clientX, y: event.clientY });
-            },
+            ...(menu ? menu.getTriggerProps(menuTarget, undefined, 'dsmgr:' + key) : {
+              // Right-click opens the row's own menu at the cursor, like the More actions button; drafts have no actions.
+              onContextMenu: (event) => {
+                if (!folder && row.blank) return;
+                event.preventDefault(); event.stopPropagation();
+                setMenuAt({ key, x: event.clientX, y: event.clientY });
+              },
+            }),
             onClick: (event) => {
               select(event, row);
               if (event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -1113,9 +1339,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             }, onDragEnd: () => { dragging = null; setDropTarget(null); },
           }, folder ? h(FolderIcon, { depth: row.depth, open: expanded }) : h('span', {
             className: 'dsmgr-status ' + (status?.pendingInteraction ? 'dsmgr-pending' : statusLabel ? 'dsmgr-running' : ''),
-            title: statusLabel, 'aria-label': statusLabel || undefined }, !row.archived && statusLabel && h(ui.StateDot, {
+            title: statusLabel, 'aria-label': statusLabel || undefined }, !row.archived && statusLabel ? h(ui.StateDot, {
               state: status?.pendingInteraction ? 'warning' : running || runningChildren ? 'ongoing' : 'done',
-            })),
+            }) : !row.archived && !row.blank && nativeSlot('sidebar.session.row.leading', { sessionId: row.id })),
           folder ? h('span', { className: 'dsmgr-label', title }, title)
             : h('span', { className: 'dsmgr-label' }, title),
           folder && activitySummary(activity.folders.get(row.id), 'summary', { folderId: row.id }),
@@ -1123,32 +1349,37 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           !folder && rowTags.length > 0 && h('span', { className: 'dsmgr-tags', 'aria-label': rowTags.map((tag) => tag.name).join(', ') },
             rowTags.slice(0, 2).map(tagDot), rowTags.length > 2 && h('span', { className: 'dsmgr-tag-more' }, '+' + (rowTags.length - 2))),
           timeText && h('span', { className: 'dsmgr-time' }, timeText),
+          rowTrailing && h('span', { className: 'dsmgr-native-trailing' }, rowTrailing),
           !folder && !row.archived && pinned.has(row.id) && h('span', { className: 'dsmgr-pin', 'aria-label': t('pin'), title: t('pin') }, icon('PinFill', { size: 14 })),
-          h('span', { className: 'dsmgr-actions', onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(), draggable: false,
+          !row.blank && h('span', { className: 'dsmgr-actions', onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(), draggable: false,
             onDragStart: (event) => event.preventDefault() },
-          h(Actions, { label: t('more'), disabled: busy, point: menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: folder ? [
-            item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: row.workspaceId, parentId: row.id })),
-            item('session', t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
-            item('rename', t('rename'), 'EditOutline', () => rename(row)),
-            item('delete', t('remove'), 'TrashOutline', () => setDialog({ type: 'delete', row }), false, true),
-          ] : row.archived ? [
-            item('restore', t('restore'), 'UnarchiveOutline', restoreSession),
-          ] : [
-            item('pin', pinned.has(row.id) ? t('unpin') : t('pin'), 'PinOutline', safe(() => pinned.has(row.id) ? ctx.uiWorkspace.unpinSession(row.id) : ctx.uiWorkspace.pinSession(row.id))),
-            item('rename', t('rename'), 'EditOutline', () => rename(row), row.blank),
-            item('tags', t('tagsMenu'), 'ChecklistOutline', () => openTags(row), row.blank),
-            item('archive', t('archive'), 'ArchiveOutline', safe(() => adapter.archive(row.id)), row.blank),
-          ] }),
+          menu && renderFactorySlot
+            ? (menuTarget && renderFactorySlot('contextMenu.button', { target: menuTarget, label: t('more'), size: 'row', opener: 'dsmgr:' + key }))
+            : h(Actions, { label: t('more'), disabled: busy, point: menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: folder ? [
+              item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: row.workspaceId, parentId: row.id })),
+              item('session', t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
+              item('rename', t('rename'), 'EditOutline', () => rename(row)),
+              item('delete', t('remove'), 'TrashOutline', () => setDialog({ type: 'delete', row }), false, true),
+            ] : row.archived ? [
+              item('restore', t('restore'), 'UnarchiveOutline', restoreSession),
+            ] : [
+              item('pin', pinned.has(row.id) ? t('unpin') : t('pin'), 'PinOutline', safe(() => pinned.has(row.id) ? ctx.uiWorkspace.unpinSession(row.id) : ctx.uiWorkspace.pinSession(row.id))),
+              item('rename', t('rename'), 'EditOutline', () => rename(row), row.blank),
+              item('tags', t('tagsMenu'), 'ChecklistOutline', () => openTags(row), row.blank),
+              item('archive', t('archive'), 'ArchiveOutline', safe(() => adapter.archive(row.id)), row.blank),
+            ] }),
+          hasNativeRowActions && rowActions,
           folder && iconButton(t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
-          // Native session rows put a quick archive/restore button beside the menu.
-          !folder && !row.blank && (row.archived ? iconButton(t('restore'), 'UnarchiveOutline', restoreSession)
+          // Native session rows put a quick archive/restore button beside the menu; prefer the native row.action entries.
+          !folder && !row.blank && !hasNativeRowActions && (row.archived ? iconButton(t('restore'), 'UnarchiveOutline', restoreSession)
             : iconButton(t('archive'), 'ArchiveOutline', safe(() => adapter.archive(row.id))))));
           if (folder) return element;
           // Native session rows show the full title and age in a hover card anchored on the whole row.
           return h(ui.HoverCard, { key, anchor: element, content: h('div', { className: 'dsmgr-hover' },
             h('div', { className: 'dsmgr-hover-title' }, title),
             rowTags.length > 0 && h('div', { className: 'dsmgr-hover-tags' }, rowTags.map((tag) => h('span', { key: tag.id }, tagLabel(tag)))),
-            timeText && h('div', { className: 'dsmgr-hover-time' }, time.unit === 'now' ? timeText : t('time.ago', { t: timeText }))) });
+            timeText && h('div', { className: 'dsmgr-hover-time' }, time.unit === 'now' ? timeText : t('time.ago', { t: timeText })),
+            nativeSlot('sidebar.session.row.hover', { sessionId: row.id })) });
         }
         async function removeFolder(archive) {
           const id = dialog.row.id;
@@ -1220,9 +1451,13 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               : only && !groupsWithRows.length ? h('p', { className: 'dsmgr-hint' }, t('noTagged'))
               : groupsWithRows.filter((group) => group.workspaceId || group.rows.length).map((group) => {
               const open = workspaceOpen(group);
+              const workspaceTarget = group.workspaceId && group.path !== undefined
+                ? { kind: 'workspace', value: { workspaceId: group.workspaceId, path: group.path, displayTitle: workspaceTitle(group) } }
+                : undefined;
               return h('div', { key: group.workspaceId }, h('div', { role: 'treeitem', 'aria-level': 1, 'aria-expanded': open,
                 tabIndex: 0, className: 'dsmgr-row dsmgr-workspace', title: group.path,
                 onClick: () => toggle(workspaceKey(group.workspaceId), !open),
+                ...(menu ? menu.getTriggerProps(workspaceTarget, undefined, 'dsmgr:' + workspaceKey(group.workspaceId)) : {}),
                 ...dropProps(workspaceKey(group.workspaceId), group.workspaceId) },
               // Native project rows swap the folder for a rotating chevron on hover.
               h('span', { className: 'dsmgr-folder-icon dsmgr-workspace-folder' }, icon(open ? 'FolderOpen' : 'FolderClose')),
@@ -1230,13 +1465,21 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               h('span', { className: 'dsmgr-label' }, group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace')),
               activitySummary(activity.workspaces.get(group.workspaceId), 'workspaceSummary'),
               group.workspaceId && h('span', { className: 'dsmgr-actions' },
-                h(Actions, { label: t('more'), disabled: busy, items: [
-                  item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: group.workspaceId, parentId: null })),
-                  item('session', t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))),
-                ] }), iconButton(t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))))),
+                menu && renderFactorySlot
+                  ? (workspaceTarget && renderFactorySlot('contextMenu.button', { target: workspaceTarget, label: t('more'), size: 'row', opener: 'dsmgr:' + workspaceKey(group.workspaceId) }))
+                  : h(Actions, { label: t('more'), disabled: busy, items: [
+                    item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: group.workspaceId, parentId: null })),
+                    item('session', t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))),
+                  ] }), iconButton(t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))))),
               open && group.rows.map(rowView), open && group.rows.length === 0 && h('p', { className: 'dsmgr-hint' }, t('empty')));
             })),
           toast && h(ui.Toast, { key: toast.id, text: toast.text, onDone: () => setToast((current) => current?.id === toast.id ? null : current) }),
+          typeof adapter?.workspaceActionRequest?.getSnapshot === 'function'
+            && typeof adapter?.workspaceActionRequest?.subscribe === 'function'
+            && typeof adapter?.renameWorkspace === 'function' && typeof adapter?.deleteWorkspace === 'function'
+            && typeof adapter?.settleWorkspaceAction === 'function' &&
+            h(NativeWorkspaceAction, { source: adapter.workspaceActionRequest, workspaces: workspaces.items,
+              rename: adapter.renameWorkspace, remove: adapter.deleteWorkspace, settle: adapter.settleWorkspaceAction, t }),
           tagMenu && h(TagMenu, { tags, ids: tagMenu.ids, point: tagMenu.point, t, onClose: () => setTagMenu(null),
             onToggle: (tagId, on) => editTags((previous) => model.setSessionTag(previous, tagMenu.ids, tagId, on)),
             onNew: () => { setTagMenu(null); setDialog({ type: 'tag', ids: tagMenu.ids }); } }),
@@ -1398,6 +1641,7 @@ const styles = `
 .dsmgr-row[data-kind=folder],.dsmgr-workspace{width:100%;container-type:inline-size}.dsmgr header{container-type:inline-size}@container(max-width:260px){.dsmgr-folder-count~.dsmgr-folder-count{display:none}}
 .dsmgr-time{font-size:10px;line-height:16px;flex:none;color:var(--dsw-alias-label-tertiary)}.dsmgr-pin{display:inline-flex;align-items:center;justify-content:center;width:16px;height:20px;margin-left:6px;flex:none;color:var(--dsw-alias-label-caption)}
 .dsmgr-actions{display:none;align-items:center;gap:15px;flex:none}.dsmgr-row:hover>.dsmgr-actions,.dsmgr-row:focus-within>.dsmgr-actions,.dsmgr-actions:has([aria-expanded=true]){display:inline-flex}.dsmgr-row:hover>.dsmgr-time,.dsmgr-row:hover>.dsmgr-pin,.dsmgr-row:focus-within>.dsmgr-time,.dsmgr-row:focus-within>.dsmgr-pin{display:none}
+.dsmgr-native-trailing{display:inline-flex;align-items:center;gap:4px;flex:none}.dsmgr-row:hover>.dsmgr-native-trailing,.dsmgr-row:focus-within>.dsmgr-native-trailing{display:none}
 .dsmgr-icon-button{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;padding:0;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}.dsmgr header .dsmgr-icon-button{width:28px;height:28px}.dsmgr-icon-button:hover{color:var(--dsw-alias-label-primary)}.dsmgr header .dsmgr-icon-button:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dsmgr button:disabled,.dsmgr-dialog button:disabled{opacity:.4;cursor:default}.dsmgr button:focus-visible,.dsmgr-row:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
 .dsmgr-overflow{display:block;text-align:left;font-size:12px!important;line-height:20px;color:var(--dsw-alias-label-tertiary);background:transparent;border:0;padding:4px 8px}.dsmgr-overflow:hover{color:var(--dsw-alias-label-primary)}.dsmgr-hint{font-size:12px;padding:2px 10px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}

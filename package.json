@@ -1,6 +1,6 @@
 {
   "name": "@yuxhangz/dsh-session-manager",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "description": "Nested session folders in the DSH sidebar: folders, tags, and activity counts you can click to jump.",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "sessions", "folders", "sidebar", "tags"],
@@ -14,6 +14,6 @@
   "scripts": { "build": "node build.cjs", "test": "node --test test/*.test.cjs", "check": "node --check client.js && node --check index.js" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-workspace"] }
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-workspace", "@deepseek-ai/dsh-client-ui-context-menu"] }
   }
 }

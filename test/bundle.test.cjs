@@ -12,6 +12,7 @@ test('manifest exports real runtime, localized metadata, icon and unique bundle 
   assert.equal(manifest.name, '@yuxhangz/dsh-session-manager');
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-context-menu'));
   for (const key of ['.', './client', './package.json', './icon']) {
     assert.ok(fs.statSync(path.join(root, manifest.exports[key])).isFile());
   }

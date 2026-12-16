@@ -64,3 +64,18 @@ test('settings owns native mode switch without footer registration; modal uses n
   assert.match(source, /'data-modal-autofocus': true/);
   assert.match(source, /h\(ui.Button, \{ key: 'save', variant: 'primary'/);
 });
+
+test('native shared context menus and row extension slots keep the old-shell fallback', () => {
+  assert.match(source, /ctx\.get\?\.\('contextMenus'\)/);
+  assert.match(source, /contextMenus\.register\(contribution\)/);
+  assert.match(source, /menu\.getTriggerProps\(menuTarget/);
+  assert.match(source, /renderFactorySlot\('contextMenu\.button'/);
+  assert.match(source, /entriesOfSlot\(name\)/);
+  for (const slot of ['sidebar.workspaces.session.row.action', 'sidebar.session.row.leading', 'sidebar.session.row.trailing', 'sidebar.session.row.hover']) {
+    assert.ok(source.includes("'" + slot + "'"), `row slot ${slot} is rendered`);
+  }
+  assert.match(source, /NativeWorkspaceAction/);
+  assert.match(source, /workspaceActionRequest/);
+  // The plugin-owned menu path is still present when no shared context-menu service exists.
+  assert.match(source, /h\(Actions, \{ label: t\('more'\)/);
+});
