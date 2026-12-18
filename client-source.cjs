@@ -41,7 +41,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       undo: '撤销移动', empty: '暂无会话', ungrouped: '未分组', name: '名称', loading: '正在加载…',
       incompatible: 'Session Manager 与当前 DSH 接口不兼容，已保留原生列表。',
       storageError: '分组数据无法读取；已保留原生列表，未覆盖已保存数据。',
-      changed: '其他窗口更新了分组；撤销历史已清空。', moved: '移动完成，可按 Ctrl+Z 撤销',
+      changed: '其他窗口更新了分组；撤销历史已清空。', moved: '移动完成，可按 Ctrl+Z 撤销', moveCancelled: '已取消操作',
       noMatches: '没有匹配的会话', refineSearch: '结果较多，请缩小搜索范围', restoreFirst: '已归档会话请先恢复后查看',
       search: '搜索会话', hideArchived: '隐藏已归档', more: '更多操作', noUndo: '暂无可撤销的移动', undone: '已撤销移动', noArchived: '暂无已归档会话',
       showMore: '展开其余 {n} 个会话', collapse: '收起会话', restored: '已恢复到原位置',
@@ -74,7 +74,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       undo: 'Undo move', empty: 'No sessions', ungrouped: 'Ungrouped', name: 'Name', loading: 'Loading…',
       incompatible: 'Session Manager is incompatible with this DSH interface. The native list was retained.',
       storageError: 'Folder data could not be read. The native list and saved data were retained.',
-      changed: 'Another window updated folders; undo history was cleared.', moved: 'Moved. Press Ctrl+Z to undo.',
+      changed: 'Another window updated folders; undo history was cleared.', moved: 'Moved. Press Ctrl+Z to undo.', moveCancelled: 'Operation cancelled',
       noMatches: 'No matching sessions', refineSearch: 'More results available. Refine your search.', restoreFirst: 'Restore this archived session before opening it.',
       search: 'Search sessions', hideArchived: 'Hide archived', more: 'More actions', noUndo: 'No moves to undo', undone: 'Move undone', noArchived: 'No archived sessions',
       showMore: 'Show {n} more sessions', collapse: 'Collapse sessions', restored: 'Restored to original location',
@@ -665,7 +665,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             }, { drag: true });
             setSelection({ selection: [], anchor: null });
             if (store.getSnapshot() !== before) setMessage(t('moved'));
-          } catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+          } catch (error) {
+            report(error);
+            // Dropping a folder into its own subtree is an ordinary cancelled drag, not a failure worth exposing as a model error.
+            setMessage(error.code === 'FOLDER_CYCLE' ? t('moveCancelled') : t('failed') + ': ' + error.message);
+          }
           dragging = null; setDropTarget(null);
         }
         // Where a drop lands: workspace rows and session-only drags move into; with folders dragged, a folder row's top/bottom

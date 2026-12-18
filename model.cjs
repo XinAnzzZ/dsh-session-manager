@@ -177,7 +177,9 @@ function moveItems(state, items, target) {
     }
     return false;
   };
-  if (hasSelectedAncestor(target.folderId)) throw new Error('Cannot move a folder into itself or its descendant');
+  if (hasSelectedAncestor(target.folderId)) {
+    throw Object.assign(new Error('Cannot move a folder into itself or its descendant'), { code: 'FOLDER_CYCLE' });
+  }
   const sessionFolders = { ...state.sessionFolders };
   for (const item of items) {
     if (item.kind !== 'session' || hasSelectedAncestor(own(sessionFolders, item.id) ? sessionFolders[item.id] : null)) continue;

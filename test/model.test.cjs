@@ -331,7 +331,8 @@ test('placeItems reorders sibling folders, keeps dragged relative order and move
   assert.deepEqual(roots(lifted), ['a', 'b', 'd', 'c']);
   assert.deepEqual(roots(placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: null })), ['b', 'c', 'a']);
   assert.equal(placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: 'a' }), state);
-  assert.throws(() => placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: 'd' }), /into itself/);
+  assert.throws(() => placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: 'd' }),
+    error => error.code === 'FOLDER_CYCLE' && /into itself/.test(error.message));
   assert.throws(() => placeItems(state, [folderItem('a')], { workspaceId: 'x', refId: 'b' }), /across workspaces/);
 });
 

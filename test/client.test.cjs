@@ -609,7 +609,26 @@ test('folder move rejects descendant cycle without persistence change', t => {
   row(tree, 'folder:child').props.onDrop(event());
   assert.equal(app.storage.writes, 0);
   assert.equal(app.errors.length, 1);
-  assert.match(text(app.render()), /Cannot move a folder into itself/);
+  assert.match(text(app.render()), /Operation cancelled/);
+  assert.doesNotMatch(text(app.render()), /Operation failed|Cannot move a folder/);
+  // Dropping on a descendant's top/bottom edge takes the placeItems path and gets the same cancelled copy.
+  row(app.render(), 'folder:a').props.onDragStart(event());
+  row(app.render(), 'folder:child').props.onDrop(event({ clientY: 2 }));
+  assert.equal(app.storage.writes, 0);
+  assert.equal(app.errors.length, 2);
+  assert.match(text(app.render()), /Operation cancelled/);
+  assert.doesNotMatch(text(app.render()), /Operation failed|Cannot move a folder/);
+});
+
+test('drop failures other than an invalid target still show the error detail', t => {
+  const app = setup(t);
+  app.storage.setItem = () => { throw new Error('Quota exceeded'); };
+  const tree = app.render();
+  row(tree, 'session:s1').props.onDragStart(event());
+  row(tree, 'folder:a').props.onDrop(event());
+  assert.equal(app.storage.writes, 0);
+  assert.equal(app.errors.length, 1);
+  assert.match(text(app.render()), /Operation failed: Quota exceeded/);
 });
 
 test('folder creation and rename dialog save through model and storage', async t => {
