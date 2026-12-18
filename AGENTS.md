@@ -57,6 +57,7 @@ npm pack --dry-run --json --ignore-scripts
 - 客户端 primitives 的 API 会随版本增删且不报错。升级 DSH 后先跑一遍测试和 `ui-regression.test.cjs` 的锚点断言，别等用户报告弹窗位置不对。
 - 打开、新建、重命名、归档、恢复、置顶会话一律走原生接口，插件不自己改会话数据。
 - 工作区排序走 `ctx.workspaces.insertBefore`（Host 持久化的 registry 顺序），拖拽权限由侧栏 slot 标准 prop `useWorkspaceAccess(workspaceId, 'workspace/insertBefore')` 决定；两者缺失时禁用工作区拖拽。插件不保存第二份工作区顺序。`useWorkspaceAccess` 是 hook，必须在按 workspaceId 挂载的独立组件（`WorkspaceAccess`）里调用，不能放进列表 map，否则工作区增删会改变 Tree 的 hook 顺序。
+- 拖动预览用 primitives 的 `ui.useRowDragPreview(className, inheritedProperties)`（DSH 0.3.0 导出，缺失时回退浏览器默认预览），在 Tree 顶部调用一次（hook 顺序固定），start/clear 挂到会话/文件夹/置顶/工作区的 dragstart、dragend 和三个 drop 路径上。工作区排序的落点挂在整组容器（`role="group"`，标题 + 子行）上，按组中线计算前/后；标题行自己的 `dropProps` 只服务会话/文件夹的移入。现有测试按组容器取 `data-drop-target`，改结构时一起更新。
 
 ## 约束
 

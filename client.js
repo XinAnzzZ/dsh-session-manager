@@ -592,6 +592,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   const PRESETS = ['#ef4444', '#f97316', '#f59e0b', '#eab308', '#84cc16', '#22c55e', '#0d9488', '#06b6d4',
     '#0ea5e9', '#3b82f6', '#6366f1', '#8b5cf6', '#a855f7', '#db2777', '#f43f5e', '#64748b'];
   const HEX = /^#[0-9a-f]{6}$/i;
+  // Sidebar layout values the native row-drag preview carries into its offscreen clone.
+  const DRAG_PREVIEW_PROPERTIES = ['--dsh-sidebar-row-padding', '--dsh-sidebar-label-gap', '--dsh-sidebar-paint-inset'];
   const rgbOf = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
   const hexOf = (rgb) => '#' + rgb.map((n) => Math.round(n).toString(16).padStart(2, '0')).join('');
   function hsvOf(hex) {
@@ -1035,6 +1037,10 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         delete standard.t;
         const state = useSource(store), sessions = useSource(sessionSource), workspaces = useSource(workspaceSource);
         const menu = typeof useContextMenu === 'function' ? useContextMenu() : null;
+        // The public primitives hook draws the native row copy as the drag image; older shells fall back to the browser's own preview.
+        // Whether the shell exports it is fixed for the plugin's lifetime, so hook order cannot change between renders.
+        const dragPreview = typeof ui.useRowDragPreview === 'function'
+          ? ui.useRowDragPreview('dsmgr-drag-preview', DRAG_PREVIEW_PROPERTIES) : null;
         const menuActions = React.useRef(null);
         const [, setNativeSlotsVersion] = React.useState(0);
         React.useEffect(() => {
@@ -1225,6 +1231,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         function drop(event, transform, revealKey) {
           event.preventDefault(); event.stopPropagation();
           if (!dragging || busy) return;
+          // The source row may be re-rendered by the move before dragend fires, so retire the native preview here too.
+          dragPreview?.clear?.();
           try { const before = store.getSnapshot();
             // The target is opened in the same write, so the rows land visible; presentation-only, so undo is unaffected.
             change((previous) => {
@@ -1304,6 +1312,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               const dragged = pinnedDrag, zone = zoneAt(event), at = pinnedVisibleIds.indexOf(id);
               const beforeId = zone === 'before' ? id : (pinnedVisibleIds[at + 1] ?? null);
               pinnedDrag = null; setPinnedDrop(null);
+              dragPreview?.clear?.();
               movePinned(dragged, beforeId);
             },
           };
@@ -1318,18 +1327,17 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           const r = event.currentTarget.getBoundingClientRect();
           return event.clientY - r.top < r.height / 2 ? 'before' : 'after';
         };
-        // Session and folder drags keep the existing "move into" behaviour; workspace drags use the top/bottom half.
-        const workspaceRowDropProps = (group, canReorder) => {
-          const target = workspaceKey(group.workspaceId);
-          const base = dropProps(target, group.workspaceId);
+        // Like the native list, a workspace drag targets the whole group (header + children); the group's midline picks before/after.
+        // Session and folder drags are not handled here: the workspace header keeps its own "move into" dropProps.
+        const workspaceGroupDropProps = (group, canReorder) => {
+          if (!group.workspaceId) return {};
           return {
-            ...base,
-            'data-drop-target': workspaceDrop?.id === group.workspaceId ? workspaceDrop.zone : base['data-drop-target'],
+            'data-drop-target': workspaceDrop?.id === group.workspaceId ? workspaceDrop.zone : undefined,
             onDragOver: (event) => {
-              if (!workspaceDrag) { base.onDragOver(event); return; }
+              if (!workspaceDrag) return;
               if (!canReorder || workspaceDrag === group.workspaceId) {
                 event.dataTransfer.dropEffect = 'none';
-                setWorkspaceDrop((current) => current?.id === group.workspaceId ? null : current);
+                setWorkspaceDrop(null);
                 return;
               }
               event.preventDefault(); event.stopPropagation();
@@ -1337,14 +1345,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               const zone = workspaceZone(event);
               setWorkspaceDrop((current) => current?.id === group.workspaceId && current.zone === zone ? current : { id: group.workspaceId, zone });
             },
-            onDragLeave: (event) => {
-              if (!event.currentTarget.contains?.(event.relatedTarget)) setWorkspaceDrop((current) => current?.id === group.workspaceId ? null : current);
-              if (!workspaceDrag) base.onDragLeave(event);
-            },
+            onDragLeave: (event) => { if (!event.currentTarget.contains?.(event.relatedTarget)) setWorkspaceDrop((current) => current?.id === group.workspaceId ? null : current); },
             onDrop: (event) => {
-              if (!workspaceDrag) { base.onDrop(event); return; }
+              if (!workspaceDrag) return;
               const dragged = workspaceDrag, zone = workspaceZone(event);
               workspaceDrag = null; setWorkspaceDrop(null);
+              dragPreview?.clear?.();
               if (!canReorder) return;
               event.preventDefault(); event.stopPropagation();
               if (dragged === group.workspaceId) return;
@@ -1368,8 +1374,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             workspaceDrag = workspaceId;
             event.dataTransfer.effectAllowed = 'move';
             event.dataTransfer.setData('application/x-dsh-session-manager-workspace', workspaceId);
+            dragPreview?.start?.(event);
           },
-          onDragEnd: () => { workspaceDrag = null; setWorkspaceDrop(null); },
+          onDragEnd: () => { workspaceDrag = null; setWorkspaceDrop(null); dragPreview?.clear?.(); },
         });
         const tagById = new Map(tags.tags.map((tag) => [tag.id, tag]));
         const sessionTags = (id) => (tags.sessions[id] || []).map((tagId) => tagById.get(tagId)).filter(Boolean);
@@ -1597,6 +1604,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 workspaceDrag = null; setWorkspaceDrop(null);
                 pinnedDrag = row.id;
                 event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager-pinned', row.id);
+                dragPreview?.start?.(event);
                 return;
               }
               workspaceDrag = null; setWorkspaceDrop(null);
@@ -1604,7 +1612,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               dragging = visible.filter((item) => !item.archived && keys.has(keyOf(item))).map(({ kind, id, workspaceId }) => ({ kind, id, workspaceId }));
               setSelection({ selection: [...keys], anchor: key });
               event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager', 'move');
+              dragPreview?.start?.(event);
             }, onDragEnd: () => {
+              dragPreview?.clear?.();
               if (pinnedRow) { pinnedDrag = null; setPinnedDrop(null); return; }
               dragging = null; setDropTarget(null);
             },
@@ -1756,12 +1766,13 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                   ? { kind: 'workspace', value: { workspaceId: group.workspaceId, path: group.path, displayTitle: workspaceTitle(group) } }
                   : undefined;
                 const canReorder = Boolean(group.workspaceId) && canReorderWorkspaces && !workspaceReorderLocked;
-                return h('div', { key: group.workspaceId }, h('div', { role: 'treeitem', 'aria-level': 1, 'aria-expanded': open,
+                return h('div', { key: group.workspaceId, role: 'group', className: 'dsmgr-workspace-group', ...workspaceGroupDropProps(group, canReorder) },
+                  h('div', { role: 'treeitem', 'aria-level': 1, 'aria-expanded': open,
                   tabIndex: 0, className: 'dsmgr-row dsmgr-workspace', title: group.path,
                   ...(group.workspaceId ? workspaceDragProps(group.workspaceId, canReorder && accessAllowed) : {}),
                   onClick: () => toggle(workspaceKey(group.workspaceId), !open),
                   ...(menu ? menu.getTriggerProps(workspaceTarget, undefined, 'dsmgr:' + workspaceKey(group.workspaceId)) : {}),
-                  ...(group.workspaceId ? workspaceRowDropProps(group, canReorder) : dropProps(workspaceKey(group.workspaceId), group.workspaceId)) },
+                  ...dropProps(workspaceKey(group.workspaceId), group.workspaceId) },
                 // Native project rows swap the folder for a rotating chevron on hover.
                 h('span', { className: 'dsmgr-folder-icon dsmgr-workspace-folder' }, icon(open ? 'FolderOpen' : 'FolderClose')),
                 h('span', { className: 'dsmgr-folder-icon dsmgr-chevron' }, icon('TriangleRightFill', { className: 'dsmgr-arrow' + (open ? ' dsmgr-arrow-open' : '') })),
@@ -1934,14 +1945,21 @@ module.exports = function createPlugin(React, model, persistence, ui) {
 
 const styles = `
 .dsmgr{display:flex;flex-direction:column;min-height:0;font:inherit;color:var(--dsw-alias-label-primary);height:100%;padding-right:var(--dsh-sidebar-inline-padding,8px);box-sizing:border-box}
-.dsmgr header{display:flex;align-items:center;gap:4px;height:36px;min-height:36px;margin:2px -4px 4px 0;padding-left:4px;color:var(--dsw-alias-label-tertiary)}.dsmgr-heading{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400}.dsmgr button,.dsmgr-dialog button{font:inherit;cursor:pointer}.dsmgr-tree{min-height:0;overflow:auto;flex:1}.dsmgr-row{box-sizing:border-box;display:flex;align-items:center;gap:6px;height:32px;padding:0 8px;border-radius:var(--dsw-radius-md);cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);flex-shrink:0}
+.dsmgr header{display:flex;align-items:center;gap:4px;height:36px;min-height:36px;margin:2px -4px 4px 0;padding-left:4px;color:var(--dsw-alias-label-tertiary)}.dsmgr-heading{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400}.dsmgr button,.dsmgr-dialog button{font:inherit;cursor:pointer}.dsmgr-tree{min-height:0;overflow:auto;flex:1;padding-bottom:16px}.dsmgr-row{box-sizing:border-box;display:flex;align-items:center;gap:6px;height:32px;padding:0 8px;border-radius:var(--dsw-radius-md);cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);flex-shrink:0}
 .dsmgr-row:hover,.dsmgr-row[aria-current=page]{background:var(--dsw-alias-interactive-bg-hover)}.dsmgr-selected[aria-selected=true]{background:var(--dsw-alias-interactive-bg-active)}
-.dsmgr-row[data-drop-target=into]{background:var(--dsw-alias-interactive-bg-hover-accent);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}.dsmgr-row[data-drop-target=before]{box-shadow:inset 0 2px 0 var(--dsw-alias-state-business-primary)}.dsmgr-row[data-drop-target=after]{box-shadow:inset 0 -2px 0 var(--dsw-alias-state-business-primary)}
+.dsmgr-row[data-drop-target=into]{background:var(--dsw-alias-interactive-bg-hover-accent);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+.dsmgr-row[data-drop-target=before],.dsmgr-row[data-drop-target=after],.dsmgr-workspace-group[data-drop-target=before],.dsmgr-workspace-group[data-drop-target=after]{position:relative}
+.dsmgr-row[data-drop-target=before]::before,.dsmgr-row[data-drop-target=after]::after,.dsmgr-workspace-group[data-drop-target=before]::before,.dsmgr-workspace-group[data-drop-target=after]::after{content:"";position:absolute;z-index:1;left:0;right:0;height:12px;pointer-events:none;background:linear-gradient(55deg,transparent calc(50% - 1px),var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px),transparent calc(50% + 1px)) 0 0/5px 7px no-repeat,linear-gradient(125deg,transparent calc(50% - 1px),var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px),transparent calc(50% + 1px)) 0 5px/5px 7px no-repeat,linear-gradient(var(--dsw-alias-state-business-primary) 0 0) 4px 5px/calc(100% - 4px) 2px no-repeat}
+/* Rows sit flush, so -6px centres the 12px marker on the boundary; workspace groups keep the native -8px. */
+.dsmgr-row[data-drop-target=before]::before,.dsmgr-workspace-group[data-drop-target=before]::before{top:-6px}.dsmgr-row[data-drop-target=after]::after,.dsmgr-workspace-group[data-drop-target=after]::after{bottom:-6px}
+.dsmgr-workspace-group[data-drop-target=before]::before{top:-8px}.dsmgr-workspace-group[data-drop-target=after]::after{bottom:-8px}
+.dsmgr-drag-preview{pointer-events:none;position:fixed;top:0;background:var(--dsw-specific-sidebar-fill)}
+.dsmgr-drag-preview>:first-child{box-sizing:border-box;width:100%;height:100%;margin:0}
 .dsmgr-chevron{display:none;color:var(--dsw-alias-label-caption)}.dsmgr-workspace:hover>.dsmgr-chevron{display:inline-flex}.dsmgr-workspace:hover>.dsmgr-workspace-folder{display:none}.dsmgr-arrow{transition:transform .15s var(--ds-ease-in-out)}.dsmgr-arrow-open{transform:rotate(90deg)}
 .dsmgr-hover{display:flex;flex-direction:column;gap:8px}.dsmgr-hover-title{color:#fff;overflow-wrap:break-word;font-size:14px;line-height:20px}.dsmgr-hover-time{color:#cfd3d6;font-size:12px;line-height:16px}
 .dsmgr-skeleton-row{box-sizing:border-box;display:flex;align-items:flex-start;gap:8px;min-height:48px;padding:6px 8px 7px}.dsmgr-skeleton-dot{flex:none;width:16px;height:16px;border-radius:50%}.dsmgr-skeleton-bars{display:flex;flex-direction:column;flex:1;gap:6px;min-width:0}.dsmgr-skeleton-dot,.dsmgr-skeleton-bar{background:var(--dsw-alias-bg-skeleton);animation:2s cubic-bezier(.36,0,.64,1) infinite dsmgr-pulse}.dsmgr-skeleton-bar{border-radius:var(--dsw-radius-xs);width:65%;height:16px}.dsmgr-skeleton-bar-wide{width:90%;height:13px}@keyframes dsmgr-pulse{50%{opacity:.4}}
 @media(prefers-reduced-motion:reduce){.dsmgr-arrow{transition:none}.dsmgr-skeleton-dot,.dsmgr-skeleton-bar{animation:none}}
-.dsmgr-workspace,.dsmgr-row[data-kind=folder]{height:34px}.dsmgr-workspace{margin-top:8px}.dsmgr-label{font-size:14px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.dsmgr-workspace,.dsmgr-row[data-kind=folder]{height:34px}.dsmgr-workspace-group{position:relative;margin-top:8px}.dsmgr-label{font-size:14px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .dsmgr-row[data-kind=session]{gap:0}.dsmgr-row[data-kind=session]>.dsmgr-label{margin:0 6px 0 4px}.dsmgr-status,.dsmgr-folder-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:20px;flex:none;color:var(--dsw-alias-label-tertiary)}
 .dsmgr-folder-icon[data-tone="0"]{color:var(--dsmgr-tone-0,#8b5cf6)}.dsmgr-folder-icon[data-tone="1"]{color:var(--dsmgr-tone-1,#0d9488)}.dsmgr-folder-icon[data-tone="2"]{color:var(--dsmgr-tone-2,#db2777)}body[data-ds-dark-theme] .dsmgr-folder-icon[data-tone="0"]{color:var(--dsmgr-tone-0,#a78bfa)}body[data-ds-dark-theme] .dsmgr-folder-icon[data-tone="1"]{color:var(--dsmgr-tone-1,#2dd4bf)}body[data-ds-dark-theme] .dsmgr-folder-icon[data-tone="2"]{color:var(--dsmgr-tone-2,#f472b6)}
 .dsmgr-folder-summary{display:inline-flex;gap:8px;flex:none;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary)}.dsmgr-folder-count{display:inline-flex}.dsmgr-count-button{display:inline-flex;align-items:center;gap:4px;padding:0 2px;margin:0 -2px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:inherit;font:inherit;cursor:pointer}.dsmgr-count-button:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}.dsmgr-count-button[data-activity=pending]>svg{color:var(--dsw-alias-state-warn-primary)}.dsmgr-count-button[data-activity=unread]>svg{color:var(--dsw-alias-state-success-primary)}

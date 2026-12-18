@@ -116,7 +116,29 @@ test('workspace reordering delegates to the native registry and per-workspace ac
   // Workspace drags are separate from session/folder drags so they never reach model.moveItems.
   assert.match(source, /const workspaceDragProps = \(workspaceId, reorderable\) => \(\{/);
   assert.match(source, /application\/x-dsh-session-manager-workspace/);
-  assert.match(source, /if \(!workspaceDrag\) \{ base\.onDrop\(event\); return; \}/);
+  // A workspace drag targets the whole group, never the header's session/folder "move into" drop target.
+  assert.match(source, /const workspaceGroupDropProps = \(group, canReorder\) => \{\s*if \(!group\.workspaceId\) return \{\};/);
+  assert.match(source, /className: 'dsmgr-workspace-group', \.\.\.workspaceGroupDropProps\(group, canReorder\)/);
+  assert.match(source, /if \(!workspaceDrag\) return;\s*const dragged = workspaceDrag, zone = workspaceZone\(event\);/);
+  assert.doesNotMatch(source, /workspaceRowDropProps/);
   // The native access hook is called from its own component so the tree's hook order stays fixed.
   assert.match(source, /function WorkspaceAccess\(\{ hook, workspaceId, render \}\) \{\s*return render\(Boolean\(hook\(workspaceId, 'workspace\/insertBefore'\)\)\);\s*\}/);
+});
+
+test('dragging uses the native row preview when the shell exports it, and the arrow insertion line matches the native recipe', () => {
+  assert.match(source, /const DRAG_PREVIEW_PROPERTIES = \['--dsh-sidebar-row-padding', '--dsh-sidebar-label-gap', '--dsh-sidebar-paint-inset'\];/);
+  assert.match(source, /typeof ui\.useRowDragPreview === 'function'\s*\? ui\.useRowDragPreview\('dsmgr-drag-preview', DRAG_PREVIEW_PROPERTIES\) : null;/);
+  // Only the native primitives hook is optional; writing drags without it keeps the browser's own preview.
+  assert.equal((source.match(/dragPreview\?\.start\?\.\(event\)/g) || []).length, 3, 'tree/pinned rows, workspace headers');
+  assert.equal((source.match(/dragPreview\?\.clear\?\.\(\)/g) || []).length, 5, 'drag end plus each drop path, whose source row may move before dragend');
+  assert.match(source, /\.dsmgr-drag-preview\{pointer-events:none;position:fixed;top:0;background:var\(--dsw-specific-sidebar-fill\)\}/);
+  const marker = source.match(/\.dsmgr-row\[data-drop-target=before\]::before,\.dsmgr-row\[data-drop-target=after\]::after,\.dsmgr-workspace-group\[data-drop-target=before\]::before,\.dsmgr-workspace-group\[data-drop-target=after\]::after\{([^}]+)\}/)[1];
+  assert.match(marker, /height:12px/);
+  assert.match(marker, /pointer-events:none/);
+  assert.match(marker, /linear-gradient\(55deg,transparent calc\(50% - 1px\)/);
+  assert.match(marker, /linear-gradient\(125deg,transparent calc\(50% - 1px\)/);
+  assert.match(marker, /var\(--dsw-alias-state-business-primary\) 0 0\) 4px 5px\/calc\(100% - 4px\) 2px no-repeat/);
+  assert.doesNotMatch(marker, /#[0-9a-f]{3,6}/i, 'marker uses theme variables only');
+  assert.match(source, /\.dsmgr-row\[data-drop-target=before\]::before,\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-6px\}\.dsmgr-row\[data-drop-target=after\]::after,\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-6px\}/);
+  assert.match(source, /\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-8px\}\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-8px\}/);
 });
