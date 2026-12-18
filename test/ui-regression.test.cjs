@@ -79,3 +79,29 @@ test('native shared context menus and row extension slots keep the old-shell fal
   // The plugin-owned menu path is still present when no shared context-menu service exists.
   assert.match(source, /h\(Actions, \{ label: t\('more'\)/);
 });
+
+test('pinned section stays inside the tree scroll area, never sticky, and its rows do not force a font weight', () => {
+  const pinned = source.match(/\.dsmgr-pinned\{([^}]+)\}/)[1];
+  assert.doesNotMatch(pinned, /position:|overflow:|max-height/);
+  assert.match(source, /h\('div', \{ className: 'dsmgr-tree', role: 'tree'/);
+  const toggle = source.match(/\.dsmgr-pinned-toggle\{([^}]+)\}/)[1];
+  assert.doesNotMatch(toggle, /font-weight|color:\s*#/);
+  assert.match(toggle, /color:var\(--dsw-alias-label-secondary\)/);
+  assert.match(source, /\.dsmgr-pinned-divider\{[^}]*var\(--dsw-alias-border-l2\)/);
+  assert.match(source, /\.dsmgr-row\.dsmgr-flash\{animation:dsmgr-flash 1\.2s ease-out\}/);
+  assert.match(source, /@media\(prefers-reduced-motion:reduce\)\{\.dsmgr-row\.dsmgr-flash\{animation:none/);
+  // The pinned section is the only place that marks rows data-pinned; tree rows keep their existing keys.
+  assert.match(source, /const key = pinnedRow \? 'pinned:' \+ row\.id : keyOf\(row\)/);
+});
+
+test('the crosshair locate button lives only in pinned row hover actions, after More, and never in context menus', () => {
+  const actions = source.match(/!row\.blank && h\('span', \{ className: 'dsmgr-actions'[\s\S]*?hasNativeRowActions && rowActions/)[0];
+  assert.match(actions, /pinnedRow && !row\.archived && iconButton\(t\('locateInTree'\), h\(CrosshairIcon\), \(\) => locateInTree\(row\.id\)\)/);
+  assert.ok(actions.indexOf('menu && renderFactorySlot') < actions.indexOf("iconButton(t('locateInTree')"));
+  assert.equal((source.match(/iconButton\(t\('locateInTree'\)/g) || []).length, 1);
+  assert.doesNotMatch(source, /dsmgr\.session\.locate/);
+  assert.doesNotMatch(source, /item\('locateInTree'/);
+  assert.doesNotMatch(source, /locateInTree:\s*\(id\)/);
+  assert.match(source, /function locateInTree\(id\) \{/);
+  assert.match(source, /\.dsmgr-row:hover>\.dsmgr-actions,\.dsmgr-row:focus-within>\.dsmgr-actions,\.dsmgr-actions:has\(\[aria-expanded=true\]\)\{display:inline-flex\}/);
+});

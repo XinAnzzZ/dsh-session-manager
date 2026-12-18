@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const {
   initialState, validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems,
+  initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
 } = require('../model.cjs');
 
 const folderItem = id => ({ kind: 'folder', id, workspaceId: 'w' });
@@ -332,4 +333,50 @@ test('placeItems reorders sibling folders, keeps dragged relative order and move
   assert.equal(placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: 'a' }), state);
   assert.throws(() => placeItems(state, [folderItem('a')], { workspaceId: 'w', refId: 'd' }), /into itself/);
   assert.throws(() => placeItems(state, [folderItem('a')], { workspaceId: 'x', refId: 'b' }), /across workspaces/);
+});
+
+test('pinned preferences validate the versioned shape and reject malformed or unknown data', () => {
+  assert.deepEqual(initialPinned(), { version: 1, collapsed: false, order: [] });
+  const value = { version: 1, collapsed: true, order: ['s2', 's1'] };
+  assert.equal(validatePinned(value), value);
+  for (const bad of [null, [], 'x', {}, { version: 2, collapsed: false, order: [] }, { version: 1, collapsed: 'yes', order: [] },
+    { version: 1, collapsed: false, order: ['s1', 's1'] }, { version: 1, collapsed: false, order: [''] }, { version: 1, collapsed: false, order: [1] },
+    { version: 1, collapsed: false, order: [], extra: true }, { version: 1, collapsed: false }]) {
+    assert.throws(() => validatePinned(bad), /Invalid or unsupported pinned-section state/);
+  }
+});
+
+test('pinnedOrder follows native order by default, puts new pins first and keeps existing relative order', () => {
+  assert.deepEqual(pinnedOrder(['c', 'b', 'a'], ['b'], []), ['c', 'a']);
+  // Manual order wins for known sessions; a newly pinned session not in the record goes to the front.
+  assert.deepEqual(pinnedOrder(['d', 'c', 'b', 'a'], ['b'], ['a', 'c']), ['d', 'a', 'c']);
+  // Manual records for unpinned, archived or unknown sessions never show up.
+  assert.deepEqual(pinnedOrder(['c', 'a'], ['b'], ['b', 'x', 'a', 'c']), ['a', 'c']);
+  // Duplicate native ids are collapsed, archived ones dropped, and no pins means an empty list.
+  assert.deepEqual(pinnedOrder(['a', 'a', 'archived'], ['archived'], []), ['a']);
+  assert.deepEqual(pinnedOrder([], [], ['a']), []);
+});
+
+test('reorderPinned moves one visible row before a target (or to the end) and preserves records outside the visible set', () => {
+  const prefs = { version: 1, collapsed: false, order: ['a', 'b', 'c'] };
+  assert.deepEqual(reorderPinned(prefs, ['a', 'b', 'c'], 'c', 'a').order, ['c', 'a', 'b']);
+  assert.deepEqual(reorderPinned(prefs, ['a', 'b', 'c'], 'a', 'c').order, ['b', 'a', 'c']);
+  assert.deepEqual(reorderPinned(prefs, ['a', 'b', 'c'], 'a', null).order, ['b', 'c', 'a']);
+  // Hidden records stay in place at the tail; only visible ids are reordered.
+  assert.deepEqual(reorderPinned(prefs, ['a', 'c'], 'c', 'a').order, ['c', 'a', 'b']);
+  // No-op moves (self, unknown ids, same position) return the same object.
+  assert.equal(reorderPinned(prefs, ['a', 'b', 'c'], 'a', 'a'), prefs);
+  assert.equal(reorderPinned(prefs, ['a', 'b', 'c'], 'x', 'a'), prefs);
+  assert.equal(reorderPinned(prefs, ['a', 'b', 'c'], 'a', 'b'), prefs);
+  assert.equal(reorderPinned(prefs, ['a', 'b', 'c'], 'a', 'x'), prefs);
+});
+
+test('prunePinnedOrder removes unpinned and archived records, keeps unknown ids, and returns the same object when clean', () => {
+  const prefs = { version: 1, collapsed: false, order: ['a', 'gone', 'b', 'archived', 'c'] };
+  assert.deepEqual(prunePinnedOrder(prefs, ['c', 'a'], ['archived'], ['a', 'b', 'c', 'archived']).order, ['a', 'gone', 'c']);
+  // Temporarily absent ids (not in the session catalog) are retained, as are their positions; known but unpinned ids go.
+  assert.deepEqual(prunePinnedOrder(prefs, ['a'], [], ['a', 'b', 'archived']).order, ['a', 'gone', 'c']);
+  const clean = { version: 1, collapsed: true, order: ['a', 'gone'] };
+  assert.equal(prunePinnedOrder(clean, ['a'], [], ['a']), clean);
+  assert.equal(prunePinnedOrder(clean, [], [], []), clean);
 });

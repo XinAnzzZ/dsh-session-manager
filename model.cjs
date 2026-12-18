@@ -18,6 +18,46 @@ function initialState() {
   return { version: 1, folders: [], sessionFolders: {}, expanded: {} };
 }
 
+// Pinned-section preferences are UI metadata only; the native pin set remains the membership source.
+function initialPinned() {
+  return { version: 1, collapsed: false, order: [] };
+}
+
+function validatePinned(value) {
+  if (!record(value) || Object.keys(value).sort().join(',') !== 'collapsed,order,version' || value.version !== 1 ||
+      typeof value.collapsed !== 'boolean' || !Array.isArray(value.order) ||
+      value.order.some(id => !text(id)) || new Set(value.order).size !== value.order.length) {
+    throw new Error('Invalid or unsupported pinned-section state');
+  }
+  return value;
+}
+
+// Native pins are most recently pinned first. Pins missing from the manual order are new and go to the front.
+function pinnedOrder(nativeIds, archivedIds, order) {
+  const archived = new Set(archivedIds), seen = new Set(), live = [];
+  for (const id of nativeIds) if (!seen.has(id) && !archived.has(id)) { seen.add(id); live.push(id); }
+  const known = new Set(order), active = new Set(live);
+  return [...live.filter(id => !known.has(id)), ...order.filter(id => active.has(id))];
+}
+
+// Moves one visible pinned session before beforeId (null: to the end); records outside the visible set stay as they were.
+function reorderPinned(prefs, visibleIds, id, beforeId) {
+  if (!visibleIds.includes(id) || id === beforeId) return prefs;
+  const without = visibleIds.filter(item => item !== id);
+  const at = beforeId === null ? without.length : without.indexOf(beforeId);
+  if (at < 0) return prefs;
+  const next = [...without.slice(0, at), id, ...without.slice(at)];
+  if (next.every((item, index) => item === visibleIds[index])) return prefs;
+  return { ...prefs, order: [...next, ...prefs.order.filter(item => !visibleIds.includes(item))] };
+}
+
+// Unpinned or archived sessions leave the manual order; ids that are no longer known (deleted or temporarily absent) stay.
+function prunePinnedOrder(prefs, pinnedIds, archivedIds, existingIds) {
+  const pinned = new Set(pinnedIds), archived = new Set(archivedIds), existing = new Set(existingIds);
+  const order = prefs.order.filter(id => !archived.has(id) && (pinned.has(id) || !existing.has(id)));
+  return order.length === prefs.order.length ? prefs : { ...prefs, order };
+}
+
 // Persistence boundary: invalid data is an error, never an instruction to reset storage.
 function validateState(value) {
   if (!record(value) || Object.keys(value).sort().join(',') !== 'expanded,folders,sessionFolders,version' ||
@@ -355,7 +395,8 @@ function clearOnceTags(state, sessionId) {
 }
 
 module.exports = {
-  initialState, validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
+  initialState, initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
+  validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems, sessionActivity, treeActivity, folderChain,
   validateTags, saveTag, deleteTag, setSessionTag, clearOnceTags,
 };

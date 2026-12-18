@@ -23,6 +23,46 @@ function initialState() {
   return { version: 1, folders: [], sessionFolders: {}, expanded: {} };
 }
 
+// Pinned-section preferences are UI metadata only; the native pin set remains the membership source.
+function initialPinned() {
+  return { version: 1, collapsed: false, order: [] };
+}
+
+function validatePinned(value) {
+  if (!record(value) || Object.keys(value).sort().join(',') !== 'collapsed,order,version' || value.version !== 1 ||
+      typeof value.collapsed !== 'boolean' || !Array.isArray(value.order) ||
+      value.order.some(id => !text(id)) || new Set(value.order).size !== value.order.length) {
+    throw new Error('Invalid or unsupported pinned-section state');
+  }
+  return value;
+}
+
+// Native pins are most recently pinned first. Pins missing from the manual order are new and go to the front.
+function pinnedOrder(nativeIds, archivedIds, order) {
+  const archived = new Set(archivedIds), seen = new Set(), live = [];
+  for (const id of nativeIds) if (!seen.has(id) && !archived.has(id)) { seen.add(id); live.push(id); }
+  const known = new Set(order), active = new Set(live);
+  return [...live.filter(id => !known.has(id)), ...order.filter(id => active.has(id))];
+}
+
+// Moves one visible pinned session before beforeId (null: to the end); records outside the visible set stay as they were.
+function reorderPinned(prefs, visibleIds, id, beforeId) {
+  if (!visibleIds.includes(id) || id === beforeId) return prefs;
+  const without = visibleIds.filter(item => item !== id);
+  const at = beforeId === null ? without.length : without.indexOf(beforeId);
+  if (at < 0) return prefs;
+  const next = [...without.slice(0, at), id, ...without.slice(at)];
+  if (next.every((item, index) => item === visibleIds[index])) return prefs;
+  return { ...prefs, order: [...next, ...prefs.order.filter(item => !visibleIds.includes(item))] };
+}
+
+// Unpinned or archived sessions leave the manual order; ids that are no longer known (deleted or temporarily absent) stay.
+function prunePinnedOrder(prefs, pinnedIds, archivedIds, existingIds) {
+  const pinned = new Set(pinnedIds), archived = new Set(archivedIds), existing = new Set(existingIds);
+  const order = prefs.order.filter(id => !archived.has(id) && (pinned.has(id) || !existing.has(id)));
+  return order.length === prefs.order.length ? prefs : { ...prefs, order };
+}
+
 // Persistence boundary: invalid data is an error, never an instruction to reset storage.
 function validateState(value) {
   if (!record(value) || Object.keys(value).sort().join(',') !== 'expanded,folders,sessionFolders,version' ||
@@ -360,7 +400,8 @@ function clearOnceTags(state, sessionId) {
 }
 
 module.exports = {
-  initialState, validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
+  initialState, initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
+  validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems, sessionActivity, treeActivity, folderChain,
   validateTags, saveTag, deleteTag, setSessionTag, clearOnceTags,
 };
@@ -506,7 +547,12 @@ async function openHostStorage(url, request = (...args) => fetch(...args)) {
     data = { ...data };
     if (value === null) delete data[key]; else data[key] = value;
     queue = queue.then(() => call({ key, value, previous })).catch(async (error) => {
-      try { settle(error.data ?? await call()); } catch (reason) { emit(key, reason); }
+      let fresh;
+      try { fresh = error.data ?? await call(); } catch (reason) { emit(key, reason); emit(key, error); return; }
+      const changed = settle(fresh);
+      // Another shell already holds exactly this value (for example both windows pruning the same derived record):
+      // the host state is what this write asked for, so converge silently instead of reporting a conflict.
+      if ((fresh[key] ?? null) === value) { for (const changedKey of changed) emit(changedKey, null); return; }
       emit(key, error);
     });
   };
@@ -536,6 +582,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   const MODE_KEY = 'dsh.session-manager.tree-view';
   const COLOR_KEY = 'dsh.session-manager.folder-colors';
   const TAG_KEY = 'dsh.session-manager.tags';
+  const PINNED_KEY = 'dsh.session-manager.pinned';
   const NEW_TAG = '\0new-tag';
   // Host route registered by index.js; relative so it resolves against the page's base URL.
   const ROUTE = 'dsh-session-manager/storage';
@@ -587,6 +634,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       editTag: '编辑标签', deleteTag: '删除标签', deleteTagMessage: '将删除标签「{name}」，并从 {n} 个会话移除。', tagUsage: '{n} 个会话',
       tagStorageError: '标签数据无法读取，已停止写入以免覆盖已保存数据。',
       presetColors: '标准色', hue: '色相',
+      pinnedTitle: '置顶', pinnedCollapse: '折叠置顶区', pinnedExpand: '展开置顶区',
+      locateInTree: '在树中定位', locateMissingTree: '在树中找不到该会话',
+      pinnedStorageError: '置顶区偏好无法读取，已按原生顺序显示并暂停写入，以免覆盖已保存数据。',
     },
     en: {
       summary: 'Includes subfolders', workspaceSummary: 'Includes all folders in this workspace', totalSummary: 'All workspaces, including ungrouped', total: 'Unarchived sessions', idle: 'Idle',
@@ -617,6 +667,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       editTag: 'Edit tag', deleteTag: 'Delete tag', deleteTagMessage: 'Delete tag "{name}" and remove it from {n} sessions.', tagUsage: '{n} sessions',
       tagStorageError: 'Tag data could not be read. Writes are paused so saved data is not overwritten.',
       presetColors: 'Standard colors', hue: 'Hue',
+      pinnedTitle: 'Pinned', pinnedCollapse: 'Collapse pinned section', pinnedExpand: 'Expand pinned section',
+      locateInTree: 'Locate in tree', locateMissingTree: 'Session not found in the tree',
+      pinnedStorageError: 'Pinned section preferences could not be read. Native order is shown and writes are paused so saved data is not overwritten.',
     },
   };
   const workspaceKey = (id) => 'workspace:' + JSON.stringify(id);
@@ -883,7 +936,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       let storage, store;
       const source = (service) => ({ subscribe: (listener) => service.list.subscribe(listener), getSnapshot: () => service.list.getSnapshot() });
       const sessionSource = source(ctx.sessions), workspaceSource = source(ctx.workspaces);
-      let adapter, dragging = null, disposeTree;
+      let adapter, dragging = null, pinnedDrag = null, disposeTree;
       let searchRequest = 0;
       const searchListeners = new Set();
       const searchSource = { subscribe: (listener) => { searchListeners.add(listener); return () => searchListeners.delete(listener); },
@@ -925,6 +978,26 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         if (next === tags) return;
         storage.setItem(TAG_KEY, JSON.stringify(next));
         publishTags(next);
+      }
+      // Pinned section preferences (fold state and manual order); the native pin set stays the source of membership.
+      // An unreadable value pauses writes and falls back to native order, like tags.
+      let pinnedState = { prefs: model.initialPinned(), failed: false };
+      const pinnedListeners = new Set();
+      const pinnedSource = { subscribe: (listener) => { pinnedListeners.add(listener); return () => pinnedListeners.delete(listener); },
+        getSnapshot: () => pinnedState };
+      const publishPinned = (prefs, failed) => { pinnedState = { prefs, failed }; for (const listener of pinnedListeners) listener(); };
+      function readPinned() {
+        try {
+          const raw = storage.getItem(PINNED_KEY);
+          publishPinned(raw === null ? model.initialPinned() : model.validatePinned(JSON.parse(raw)), false);
+        } catch (error) { report(error); publishPinned(model.initialPinned(), true); }
+      }
+      function changePinned(transform) {
+        if (pinnedState.failed) throw new Error(t('pinnedStorageError'));
+        const next = model.validatePinned(transform(pinnedState.prefs));
+        if (next === pinnedState.prefs) return;
+        storage.setItem(PINNED_KEY, JSON.stringify(next));
+        publishPinned(next, false);
       }
       // shortcut: native dialog callbacks are introspected in 0.2.1-rc.2; use a public action API when DSH exposes one.
       // Archive moved out of the session-menu slot in DSH 0.2.2: uiWorkspace owns it now, and the slot entry lives in
@@ -988,6 +1061,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const [dropTarget, setDropTarget] = React.useState(null), toastId = React.useRef(0);
         const colors = useSource(colorSource), [menuAt, setMenuAt] = React.useState(null);
         const tags = useSource(tagSource), [tagMenu, setTagMenu] = React.useState(null), [tagFilter, setTagFilter] = React.useState(null);
+        const pinnedView = useSource(pinnedSource), pinnedPrefs = pinnedView.prefs;
+        const [pinnedDrop, setPinnedDrop] = React.useState(null);
+        const focusedPinned = React.useRef(null);
         const filterTag = tags.tags.find((tag) => tag.id === tagFilter) || null;
         // Each message remounts the native Toast so repeated text restarts its hold timer.
         const setMessage = (text) => setToast({ id: ++toastId.current, text });
@@ -1074,6 +1150,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const accounted = new Set(workspaces.items.flatMap((item) => item.sessionIds));
         const groups = [...workspaces.items, { workspaceId: '', title: t('ungrouped'), sessionIds: sessions.ids.filter((id) => !accounted.has(id)) }];
         const archived = new Set(workspaces.archivedSessionIds), pinned = new Set(workspaces.pinnedSessionIds);
+        const groupOf = (id) => groups.find((group) => group.sessionIds.includes(id)) || groups.at(-1);
         const attention = (row) => {
           const status = statuses.get(row.id);
           return row.retainedBy?.mainView > 0 || (status?.running ?? row.running) || status?.pendingInteraction || status?.completionUnread;
@@ -1104,6 +1181,15 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         const visible = q ? [...matches.values()].slice(0, 20) : groupsWithRows.flatMap((group) => !workspaceOpen(group) ? [] : group.rows.filter((row) => row.kind !== 'overflow'));
         const keyOf = (row) => row.kind + ':' + row.id;
+        // The pinned section is one flat list over every workspace (including ungrouped); archived, blank and
+        // subagent sessions never appear. A tag filter narrows it to matching sessions, like the tree.
+        const pinnedIds = model.pinnedOrder(workspaces.pinnedSessionIds, workspaces.archivedSessionIds, pinnedPrefs.order)
+          .filter((id) => { const session = sessions.byId[id]; return session && !session.blank && session.origin !== 'subagent'; });
+        const pinnedVisibleIds = only ? pinnedIds.filter((id) => only.has(id)) : pinnedIds;
+        const pinnedRows = pinnedVisibleIds.map((id) => ({ ...sessions.byId[id], kind: 'session', id, pinned: true,
+          workspaceId: groupOf(id).workspaceId, parentId: null, depth: 0, archived: false }));
+        const pinnedReady = sessions.phase === 'ready' && workspaces.phase === 'ready';
+        const showPinned = pinnedReady && !searchOpen && !q && pinnedVisibleIds.length > 0;
         const chosen = new Set(selection.selection);
         const safe = (action) => async () => {
           if (busy) return;
@@ -1174,6 +1260,44 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           try { change((previous) => model.setExpanded(previous, key, open)); }
           catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
         }
+        // Pinned order changes are UI preferences only: they never touch the folder store or its undo history.
+        function movePinned(id, beforeId) {
+          try { changePinned((previous) => model.reorderPinned(previous, pinnedVisibleIds, id, beforeId)); }
+          catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+        }
+        function togglePinnedSection() {
+          pinnedDrag = null; setPinnedDrop(null);
+          try { changePinned((previous) => ({ ...previous, collapsed: !previous.collapsed })); }
+          catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+        }
+        // Row-level drag handlers for pinned rows: single row only, insertion line before/after the hovered row.
+        const pinnedDropProps = (id) => {
+          const zoneAt = (event) => {
+            const r = event.currentTarget.getBoundingClientRect();
+            return event.clientY - r.top < r.height / 2 ? 'before' : 'after';
+          };
+          return {
+            'data-drop-target': pinnedDrop?.id === id ? pinnedDrop.zone : undefined,
+            onDragOver: (event) => {
+              if (!pinnedDrag || pinnedDrag === id) return;
+              event.stopPropagation();
+              if (pinnedPrefs.collapsed || q || only || searchOpen) { event.dataTransfer.dropEffect = 'none'; return; }
+              event.preventDefault(); event.dataTransfer.dropEffect = 'move';
+              const zone = zoneAt(event);
+              setPinnedDrop((current) => current?.id === id && current.zone === zone ? current : { id, zone });
+            },
+            onDragLeave: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPinnedDrop((current) => current?.id === id ? null : current); },
+            onDrop: (event) => {
+              if (!pinnedDrag || pinnedDrag === id) return;
+              if (pinnedPrefs.collapsed || q || only || searchOpen) return;
+              event.preventDefault(); event.stopPropagation();
+              const dragged = pinnedDrag, zone = zoneAt(event), at = pinnedVisibleIds.indexOf(id);
+              const beforeId = zone === 'before' ? id : (pinnedVisibleIds[at + 1] ?? null);
+              pinnedDrag = null; setPinnedDrop(null);
+              movePinned(dragged, beforeId);
+            },
+          };
+        };
         const tagById = new Map(tags.tags.map((tag) => [tag.id, tag]));
         const sessionTags = (id) => (tags.sessions[id] || []).map((tagId) => tagById.get(tagId)).filter(Boolean);
         function editTags(transform) {
@@ -1186,7 +1310,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         // Tags target the whole multi-selection when the row is part of it; the checklist opens at the cursor or under the row.
         function openTags(row, point) {
-          const key = keyOf(row);
+          const key = row.pinned ? 'pinned:' + row.id : keyOf(row);
           const ids = chosen.size > 1 && chosen.has(key) ? [...chosen].filter((item) => item.startsWith('session:')).map((item) => item.slice(8)) : [row.id];
           const r = point ? null : rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify(key) + ']')?.getBoundingClientRect() ?? null;
           // A point anchor is client-viewport coordinates; open under the row when the menu came from the row's own button.
@@ -1194,17 +1318,22 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           setTagMenu({ ids, point: anchor ?? { x: 0, y: 0 } });
         }
         // Native context-menu contributions resolve callbacks from here; the ref stays current across renders.
-        const findRow = (predicate) => visible.find(predicate) || groupsWithRows.flatMap((group) => group.rows).find(predicate);
+        const findRow = (predicate) => visible.find(predicate) || groupsWithRows.flatMap((group) => group.rows).find(predicate) || pinnedRows.find(predicate);
         menuActions.current = {
           newFolder: (workspaceId, parentId) => setDialog({ type: 'create', workspaceId, parentId }),
           newSession: (workspaceId, folderId) => { safe(() => newSession(workspaceId, folderId))(); },
           sessionRow: (id) => findRow((row) => row.kind === 'session' && row.id === id),
-          openTags: (id) => { const row = findRow((row) => row.kind === 'session' && row.id === id); if (row) openTags(row); },
+          openTags: (id) => {
+            // A native menu contribution carries only the session id; prefer the pinned copy when it was the one opened.
+            const row = (focusedPinned.current === id && pinnedRows.find((row) => row.id === id)) || findRow((row) => row.kind === 'session' && row.id === id);
+            if (row) openTags(row);
+          },
           renameFolder: (id) => { const row = findRow((row) => row.kind === 'folder' && row.id === id); if (row) rename(row); },
           deleteFolder: (id) => { const row = findRow((row) => row.kind === 'folder' && row.id === id); if (row) setDialog({ type: 'delete', row }); },
         };
         // Another shell changed the folders (conflict or refresh), or a write failed and the store reverts to the host copy.
         React.useEffect(() => storage.subscribe((key, failure) => {
+          if (key === PINNED_KEY) { if (failure) setMessage(t('failed') + ': ' + failure.message); return; }
           if (key !== KEY) return;
           if (failure) report(failure);
           // Plain cross-window sync stays silent; only speak up when a failure reverted us or undo history was lost.
@@ -1224,7 +1353,6 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const item = (id, label, artwork, action, disabled = false, danger = false) => ({ id, label, icon: icon(artwork), action, disabled, danger });
         const undo = () => { store.undo(); setMessage(t('undone')); };
         const activity = model.treeActivity(state, workspaces, sessions, statuses);
-        const groupOf = (id) => groups.find((group) => group.sessionIds.includes(id)) || groups.at(-1);
         const workspaceTitle = (group) => group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace');
         const [reveal, setReveal] = React.useState(null);
         React.useEffect(() => {
@@ -1232,9 +1360,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           const row = rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify('session:' + reveal.id) + ']');
           row?.scrollIntoView({ block: 'nearest' });
           row?.focus();
+          // Brief highlight only; the timer is cleared on re-reveal and unmount.
+          const timer = setTimeout(() => setReveal((current) => current === reveal ? null : current), 1200);
+          return () => clearTimeout(timer);
         }, [reveal]);
         // Jumping expands the workspace and every folder holding the session (persisted, like a manual expand), then scrolls to it.
-        function revealSession(id) {
+        function revealSession(id, missingKey = 'locateMissing') {
           const group = groupOf(id);
           const keys = [workspaceKey(group.workspaceId), ...model.folderChain(state, id, group.workspaceId).map((folder) => 'folder:' + folder.id)];
           try {
@@ -1242,7 +1373,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             const rows = model.rowsForWorkspace(store.getSnapshot(), group.workspaceId, group.sessionIds.map((sessionId) => sessions.byId[sessionId]).filter(Boolean),
               { archivedIds: [...archived], pinnedIds: [...pinned], showArchived: true });
             const target = rows.find((row) => row.kind === 'session' && row.id === id);
-            if (!target) { setMessage(t('locateMissing')); return; }
+            if (!target) { setMessage(t(missingKey)); return; }
             const key = target.parentId === null ? 'root' : 'folder:' + target.parentId;
             const count = rows.slice(0, rows.indexOf(target) + 1).filter((row) => row.kind === 'session' && row.parentId === target.parentId && !row.blank).length;
             setLimits((previous) => ({ ...previous, [group.workspaceId]: { ...previous[group.workspaceId],
@@ -1251,7 +1382,53 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); return; }
           setReveal({ id });
         }
+        // Locate from a pinned row: clear search and the tag filter, reveal the tree row without opening the session.
+        function locateInTree(id) {
+          setQuery(''); setSearchOpen(false); setTagFilter(null);
+          if (archived.has(id)) setShowArchived(true);
+          revealSession(id, 'locateMissingTree');
+        }
         function jump(id) { revealSession(id); openFromSidebar(id); }
+        // Pinned preferences: prune records of sessions that were unpinned or archived; unknown ids stay.
+        const pinnedMembership = workspaces.pinnedSessionIds.join('\0') + '|' + workspaces.archivedSessionIds.join('\0');
+        React.useEffect(() => {
+          if (!pinnedReady || pinnedView.failed) return;
+          const next = model.prunePinnedOrder(pinnedView.prefs, workspaces.pinnedSessionIds, workspaces.archivedSessionIds, sessions.ids);
+          if (next === pinnedView.prefs) return;
+          try { changePinned(() => next); } catch (error) { report(error); }
+        }, [pinnedMembership, pinnedView, pinnedReady]);
+        // Focus recovery when the focused pinned row is unpinned (or disappears): next pinned row, else previous, else the tree row.
+        const pinnedFocus = React.useRef({ membership: pinnedMembership, visible: pinnedVisibleIds });
+        if (pinnedFocus.current.membership === pinnedMembership) pinnedFocus.current.visible = pinnedVisibleIds;
+        React.useEffect(() => {
+          const before = pinnedFocus.current;
+          if (before.membership === pinnedMembership) return;
+          pinnedFocus.current = { membership: pinnedMembership, visible: pinnedVisibleIds };
+          const id = focusedPinned.current;
+          if (!id) return;
+          // A pin-set change that left the remembered row pinned (e.g. a new pin arrived) must not steal focus later.
+          if (pinned.has(id)) { focusedPinned.current = null; return; }
+          focusedPinned.current = null;
+          // Never pull focus away from an unrelated widget (e.g. the composer) when another window unpinned the row.
+          const active = typeof document === 'undefined' ? null : document.activeElement;
+          const section = rootRef.current;
+          const ownsFocus = !active || active === document.body || section?.contains?.(active)
+            || active.closest?.('[data-dsm-key]')?.dataset?.dsmKey === 'pinned:' + id;
+          if (!ownsFocus) return;
+          const order = before.visible.includes(id) ? before.visible : [...before.visible, id];
+          const index = order.indexOf(id);
+          const neighbor = [...order.slice(index + 1), ...order.slice(0, index).reverse()].find((item) => pinnedVisibleIds.includes(item));
+          if (neighbor) {
+            rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify('pinned:' + neighbor) + ']')?.focus();
+            return;
+          }
+          // Archiving also removes the row, but the tree copy is hidden until "show archived" is on.
+          if (archived.has(id)) return;
+          const treeSelector = '[data-dsm-key=' + JSON.stringify('session:' + id) + ']';
+          const target = rootRef.current?.querySelector(treeSelector);
+          if (target) target.focus();
+          else revealSession(id);
+        }, [pinnedMembership]);
         let current = Object.values(sessions.byId).find((row) => row.retainedBy?.mainView > 0);
         const seen = new Set();
         while (current?.origin === 'subagent' && current.parentId && !seen.has(current.id)) {
@@ -1275,12 +1452,16 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           ['pending', 'running', 'unread'].filter((kind) => counts[kind]).map((kind) => h(ActivityCount, {
             key: kind, kind, count: counts[kind], label: t('jump', { label: t(kind), n: counts[kind] }), stats, entries: entries(kind), onOpen: jump })));
         }
-        function rowView(row) {
+        function rowView(row, options) {
+          const pinnedRow = options?.pinned === true;
           if (row.kind === 'overflow') return h('button', { key: 'overflow:' + row.id, type: 'button', className: 'dsmgr-overflow',
             style: { paddingLeft: 28 + row.depth * 20 }, onClick: () => setLimits((previous) => ({ ...previous,
               [row.workspaceId]: { ...previous[row.workspaceId], [row.id]: row.hidden ? row.limit + 5 : 5 },
             })) }, row.hidden ? t('showMore', { n: row.hidden }) : t('collapse'));
-          const key = keyOf(row), folder = row.kind === 'folder', expanded = state.expanded['folder:' + row.id] !== false;
+          // Pinned rows are a second rendering of the same session: a distinct data key keeps them out of tree
+          // selection/drag state, and `data-pinned` marks the flat shortcut copy.
+          const key = pinnedRow ? 'pinned:' + row.id : keyOf(row);
+          const folder = row.kind === 'folder', expanded = state.expanded['folder:' + row.id] !== false;
           const status = statuses.get(row.id);
           // Shared native context-menu target; folder rows use a plugin-owned kind, sessions reuse the native kind.
           const menuTarget = folder
@@ -1304,15 +1485,17 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           const rowTrailing = !folder && !row.blank
             ? nativeSlot('sidebar.session.row.trailing', { sessionId: row.id }) : null;
           // A lone click selects too; only a real multi-selection gets its own fill, the current session keeps the hover fill.
-          const element = h('div', { key, role: 'treeitem', tabIndex: 0, className: 'dsmgr-row' + (chosen.size > 1 && chosen.has(key) ? ' dsmgr-selected' : ''),
-            'data-dsm-key': key, 'aria-level': row.depth + 2, 'aria-selected': chosen.has(key),
+          const element = h('div', { key, role: 'treeitem', tabIndex: 0, className: 'dsmgr-row' + (pinnedRow ? ' dsmgr-pinned-row' : '') +
+              (chosen.size > 1 && chosen.has(key) ? ' dsmgr-selected' : '') + (!pinnedRow && reveal?.id === row.id ? ' dsmgr-flash' : ''),
+            'data-dsm-key': key, 'aria-level': pinnedRow ? 1 : row.depth + 2, 'aria-selected': pinnedRow ? undefined : chosen.has(key),
             'aria-current': !panelActive && !folder && row.retainedBy?.mainView > 0 ? 'page' : undefined,
-            'aria-expanded': folder ? expanded : undefined, draggable: !busy && !row.archived,
+            'aria-expanded': folder ? expanded : undefined,
+            draggable: pinnedRow ? !busy && !pinnedPrefs.collapsed && !q && !only && !searchOpen : !busy && !row.archived,
             // Sessions outdent their 16px status slot so their title shares the column of sibling folder icons;
             // an empty slot would otherwise push idle titles under the previous subfolder's name.
-            style: { paddingLeft: 8 + 20 * (row.depth + (folder ? 1 : 0)) },
-            'data-kind': row.kind, 'data-archived': !folder && row.archived || undefined,
-            ...dropProps(key, row.workspaceId, folder ? { folderId: row.id } : { sessionParent: row.parentId }),
+            style: pinnedRow ? { paddingLeft: 8 } : { paddingLeft: 8 + 20 * (row.depth + (folder ? 1 : 0)) },
+            'data-kind': row.kind, 'data-archived': !folder && row.archived || undefined, 'data-pinned': pinnedRow || undefined,
+            ...(pinnedRow ? pinnedDropProps(row.id) : dropProps(key, row.workspaceId, folder ? { folderId: row.id } : { sessionParent: row.parentId })),
             ...(menu ? menu.getTriggerProps(menuTarget, undefined, 'dsmgr:' + key) : {
               // Right-click opens the row's own menu at the cursor, like the More actions button; drafts have no actions.
               onContextMenu: (event) => {
@@ -1321,7 +1504,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 setMenuAt({ key, x: event.clientX, y: event.clientY });
               },
             }),
+            // Track which copy of a session owns the interaction; the native shared menu reports only the session id.
+            onMouseDown: () => { focusedPinned.current = pinnedRow ? row.id : null; },
+            onFocus: () => { focusedPinned.current = pinnedRow ? row.id : null; },
             onClick: (event) => {
+              if (pinnedRow) { setSelection({ selection: [], anchor: null }); openFromSidebar(row.id); return; }
               select(event, row);
               if (event.ctrlKey || event.metaKey || event.shiftKey) return;
               if (folder && event.detail < 2) toggle('folder:' + row.id, !expanded);
@@ -1332,11 +1519,20 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             },
             onDoubleClick: (event) => { event.stopPropagation(); if (!event.ctrlKey && !event.shiftKey && !event.metaKey) rename(row); },
             onDragStart: (event) => {
+              if (pinnedRow) {
+                if (busy || pinnedPrefs.collapsed || q || only || searchOpen) { event.preventDefault(); return; }
+                pinnedDrag = row.id;
+                event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager-pinned', row.id);
+                return;
+              }
               const keys = chosen.has(key) ? chosen : new Set([key]);
               dragging = visible.filter((item) => !item.archived && keys.has(keyOf(item))).map(({ kind, id, workspaceId }) => ({ kind, id, workspaceId }));
               setSelection({ selection: [...keys], anchor: key });
               event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager', 'move');
-            }, onDragEnd: () => { dragging = null; setDropTarget(null); },
+            }, onDragEnd: () => {
+              if (pinnedRow) { pinnedDrag = null; setPinnedDrop(null); return; }
+              dragging = null; setDropTarget(null);
+            },
           }, folder ? h(FolderIcon, { depth: row.depth, open: expanded }) : h('span', {
             className: 'dsmgr-status ' + (status?.pendingInteraction ? 'dsmgr-pending' : statusLabel ? 'dsmgr-running' : ''),
             title: statusLabel, 'aria-label': statusLabel || undefined }, !row.archived && statusLabel ? h(ui.StateDot, {
@@ -1350,12 +1546,17 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             rowTags.slice(0, 2).map(tagDot), rowTags.length > 2 && h('span', { className: 'dsmgr-tag-more' }, '+' + (rowTags.length - 2))),
           timeText && h('span', { className: 'dsmgr-time' }, timeText),
           rowTrailing && h('span', { className: 'dsmgr-native-trailing' }, rowTrailing),
-          !folder && !row.archived && pinned.has(row.id) && h('span', { className: 'dsmgr-pin', 'aria-label': t('pin'), title: t('pin') }, icon('PinFill', { size: 14 })),
+          !pinnedRow && !folder && !row.archived && pinned.has(row.id) && h('span', { className: 'dsmgr-pin', 'aria-label': t('pin'), title: t('pin') }, icon('PinFill', { size: 14 })),
           !row.blank && h('span', { className: 'dsmgr-actions', onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(), draggable: false,
             onDragStart: (event) => event.preventDefault() },
           menu && renderFactorySlot
             ? (menuTarget && renderFactorySlot('contextMenu.button', { target: menuTarget, label: t('more'), size: 'row', opener: 'dsmgr:' + key }))
-            : h(Actions, { label: t('more'), disabled: busy, point: menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: folder ? [
+            : h(Actions, { label: t('more'), disabled: busy, point: menuAt?.key === key ? menuAt : null, onPointClose: () => setMenuAt(null), items: pinnedRow ? [
+              item('unpin', t('unpin'), 'PinOutline', safe(() => { focusedPinned.current = row.id; return ctx.uiWorkspace.unpinSession(row.id); })),
+              item('rename', t('rename'), 'EditOutline', () => rename(row)),
+              item('tags', t('tagsMenu'), 'ChecklistOutline', () => openTags(row)),
+              item('archive', t('archive'), 'ArchiveOutline', safe(() => adapter.archive(row.id))),
+            ] : folder ? [
               item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: row.workspaceId, parentId: row.id })),
               item('session', t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
               item('rename', t('rename'), 'EditOutline', () => rename(row)),
@@ -1368,6 +1569,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               item('tags', t('tagsMenu'), 'ChecklistOutline', () => openTags(row), row.blank),
               item('archive', t('archive'), 'ArchiveOutline', safe(() => adapter.archive(row.id)), row.blank),
             ] }),
+          // Only pinned rows get the crosshair: they are the duplicate shortcut, so this jumps back to the tree copy.
+          pinnedRow && !row.archived && iconButton(t('locateInTree'), h(CrosshairIcon), () => locateInTree(row.id)),
           hasNativeRowActions && rowActions,
           folder && iconButton(t('session'), 'NewChatOutline', safe(() => newSession(row.workspaceId, row.id)), !row.workspaceId),
           // Native session rows put a quick archive/restore button beside the menu; prefer the native row.action entries.
@@ -1379,7 +1582,14 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             h('div', { className: 'dsmgr-hover-title' }, title),
             rowTags.length > 0 && h('div', { className: 'dsmgr-hover-tags' }, rowTags.map((tag) => h('span', { key: tag.id }, tagLabel(tag)))),
             timeText && h('div', { className: 'dsmgr-hover-time' }, time.unit === 'now' ? timeText : t('time.ago', { t: timeText })),
+            pinnedRow && h('div', { className: 'dsmgr-hover-location' }, pinnedLocation(row.id)),
             nativeSlot('sidebar.session.row.hover', { sessionId: row.id })) });
+        }
+        // Pinned hover cards add where the session lives in the tree: workspace, then its folder chain; ungrouped shows its label.
+        function pinnedLocation(id) {
+          const group = groupOf(id);
+          if (!group.workspaceId) return t('ungrouped');
+          return [workspaceTitle(group), ...model.folderChain(state, id, group.workspaceId).reverse().map((folder) => folder.name)].join(' / ');
         }
         async function removeFolder(archive) {
           const id = dialog.row.id;
@@ -1395,7 +1605,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           }
           const elements = [...rootRef.current.querySelectorAll('[role=treeitem]')];
           const index = elements.indexOf(event.target.closest('[role=treeitem]'));
-          const row = visible.find((item) => keyOf(item) === event.target.closest('[data-dsm-key]')?.dataset.dsmKey);
+          const dsmKey = event.target.closest('[data-dsm-key]')?.dataset.dsmKey;
+          const row = dsmKey?.startsWith('pinned:') ? pinnedRows.find((item) => 'pinned:' + item.id === dsmKey)
+            : visible.find((item) => keyOf(item) === dsmKey);
           if (event.key === 'F2' && row) { event.preventDefault(); rename(row); }
           if (event.key === 'Enter') { event.preventDefault(); event.target.click(); }
           if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
@@ -1409,6 +1621,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         if (!wide) return h('button', { type: 'button', className: 'dsmgr-expand', title: t('title'), onClick: expandSidebar }, h(FolderIcon, {}));
         return h('section', { className: 'dsmgr', ref: rootRef, onKeyDown: keyboard, 'aria-label': t('title'),
+          onMouseDown: (event) => { if (!event.target?.closest?.('[data-pinned]')) focusedPinned.current = null; },
           style: Object.fromEntries(colors.flatMap((color, index) => color ? [['--dsmgr-tone-' + index, color]] : [])) },
           h('style', null, styles), h('header', null, !searchOpen && h('span', { className: 'dsmgr-heading' }, filterTag
               ? h('span', { className: 'dsmgr-filter-chip' }, tagDot(filterTag), h('span', { className: 'dsmgr-filter-name' }, filterTag.name),
@@ -1442,6 +1655,18 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               [0, 1, 2].map((index) => h('div', { key: index, className: 'dsmgr-skeleton-row' }, h('span', { className: 'dsmgr-skeleton-dot' }),
                 h('span', { className: 'dsmgr-skeleton-bars' }, h('span', { className: 'dsmgr-skeleton-bar' }),
                   h('span', { className: 'dsmgr-skeleton-bar dsmgr-skeleton-bar-wide' }))))),
+            pinnedView.failed && pinnedReady && h('p', { role: 'alert', className: 'dsmgr-hint' }, t('pinnedStorageError')),
+            // The pinned section scrolls with the tree (no sticky positioning, no own scroll box) and shares the header.
+            showPinned && h('div', { className: 'dsmgr-pinned', role: 'group', 'aria-label': t('pinnedTitle') },
+              h('div', { className: 'dsmgr-pinned-head' },
+                h('button', { type: 'button', className: 'dsmgr-pinned-toggle', 'aria-expanded': !pinnedPrefs.collapsed,
+                  'aria-label': t(pinnedPrefs.collapsed ? 'pinnedExpand' : 'pinnedCollapse'),
+                  title: t(pinnedPrefs.collapsed ? 'pinnedExpand' : 'pinnedCollapse'), onClick: togglePinnedSection },
+                  h('span', { className: 'dsmgr-pinned-chevron' }, icon('TriangleRightFill', { className: 'dsmgr-arrow' + (pinnedPrefs.collapsed ? '' : ' dsmgr-arrow-open') })),
+                  h('span', { className: 'dsmgr-pinned-title' }, t('pinnedTitle')),
+                  h('span', { className: 'dsmgr-pinned-count' }, pinnedVisibleIds.length))),
+              !pinnedPrefs.collapsed && pinnedRows.map((row) => rowView(row, { pinned: true })),
+              h('div', { className: 'dsmgr-pinned-divider' })),
             q ? h('div', { className: 'dsmgr-search-results' }, [...matches.values()].slice(0, 20).map((row) => h('div', { key: row.id },
               rowView(row), h('div', { className: 'dsmgr-search-meta' }, row.workspaceTitle,
                 row.snippet && h('span', null, row.snippet)))),
@@ -1506,7 +1731,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (disposed) return;
           storage = loaded;
           store = persistence.createStore(storage, KEY);
-          readColors(); readTags();
+          readColors(); readTags(); readPinned();
           stop = start();
         }).catch((error) => console.error(t('storageError'), error));
         return () => { disposed = true; stop?.(); };
@@ -1605,6 +1830,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (failure && key !== KEY) report(failure);
           if (key === null || key === COLOR_KEY) readColors();
           if (key === null || key === TAG_KEY) readTags();
+          if (key === null || key === PINNED_KEY) readPinned();
           if (key !== null && key !== MODE_KEY) return;
           nativeMode = storage.getItem(MODE_KEY) === 'false';
           reconcile(); for (const listener of modeListeners) listener();
@@ -1663,6 +1889,18 @@ const styles = `
 .dsmgr-search-meta{display:flex;gap:6px;margin:0 8px 4px 28px;font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}.dsmgr-search-meta span{color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsmgr-expand{background:transparent;border:0;color:inherit;cursor:pointer;padding:12px}
 .dsmgr-setting-block{display:block}
+.dsmgr-pinned{display:flex;flex-direction:column;flex-shrink:0}
+.dsmgr-pinned-head{display:flex;align-items:center;min-height:28px}
+.dsmgr-pinned-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;height:28px;padding:0 8px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;text-align:left}
+.dsmgr-pinned-toggle:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dsmgr-pinned-chevron{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--dsw-alias-label-tertiary)}
+.dsmgr-pinned-title{flex:none}
+.dsmgr-pinned-count{flex:none;margin-left:2px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.dsmgr-pinned-divider{flex:none;border-top:.5px solid var(--dsw-alias-border-l2);margin:4px 8px 0}
+.dsmgr-hover-location{color:#cfd3d6;font-size:12px;line-height:16px;overflow-wrap:anywhere}
+.dsmgr-row.dsmgr-flash{animation:dsmgr-flash 1.2s ease-out}
+@keyframes dsmgr-flash{0%,35%{background:var(--dsw-alias-interactive-bg-active);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}100%{background:transparent;box-shadow:none}}
+@media(prefers-reduced-motion:reduce){.dsmgr-row.dsmgr-flash{animation:none;background:var(--dsw-alias-interactive-bg-active);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}}
 `;
 
 }};

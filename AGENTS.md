@@ -71,9 +71,23 @@ npm pack --dry-run --json --ignore-scripts
 
 ## 发版
 
-只在 `package.json` 改版本号。README 不记版本和变更历史，功能或行为变了才更新对应段落。
+只在 `package.json` 改版本号。README 不记版本和变更历史，功能或行为变了才更新对应段落；版本变更写到 `CHANGELOG.md`。
 
 版本号按语义化版本：新增功能升中版本，只修 bug 或做兼容适配升小版本，有不兼容改动才升大版本。
+
+### 分支与 tag
+
+- `main` 是唯一的长期分支和发布线，始终保持可发布。新功能、修复和兼容适配从 `main` 切短命分支（`feature/<slug>`、`fix/<slug>`），合并回 `main` 后再发版；不在功能分支上发版。
+- 发版只改 `package.json` 的 `version`，提交标题用 `vX.Y.Z: ...`。发布前先把发布 commit 推送到 `origin/main`。
+- 每次 `npm publish` 成功后，在发布 commit 上打 annotated tag `vX.Y.Z`（`v` + `package.json` 的 `version`），再推送到 `origin`。tag 必须指向实际发布的那个 commit；已推送的 tag 不改写、不移动，发错了就发下一个 patch 版本。发布失败不打 tag。
+- 历史版本不补 tag，规则从下一个发布版本开始。
+
+### CHANGELOG
+
+- `CHANGELOG.md` 按版本倒序记录面向用户的变更，分 `Added` / `Changed` / `Fixed`，参照 Keep a Changelog，用中文写。
+- 发版时把 `Unreleased` 下的内容整理成新的 `## [vX.Y.Z] - YYYY-MM-DD` 小节（日期用发布当天），并在顶部留一个空的 `## [Unreleased]`；标题版本必须与 `package.json` 的 `version` 一致。
+- 只写用户能感知的新功能、行为变化和修复；内部重构、测试和文档小改不写。已发布的小节不再改写。
+- 发布 commit 要包含 `CHANGELOG.md` 的新版本小节，再按下面的流程推送和打 tag。
 
 包名是 `@yuxhangz/dsh-session-manager`（npm scope `yuxhangz`，GitHub 是 `XinAnzzZ`，两个账号不同是正常的）。下面三个名字必须一致，`build.cjs` 从 `package.json` 读 `name` 生成 loader id，所以只改 `package.json` 就不会漂：
 
@@ -86,7 +100,10 @@ npm pack --dry-run --json --ignore-scripts
 ```powershell
 node build.cjs; node --check client.js; node --check index.js; node --test test/*.test.cjs
 npm pack --dry-run   # 确认 9 个文件、client.js 在列
+git push origin main # 发布 commit 先推到远端
 npm publish          # 需要 2FA，交互式执行
+git tag -a vX.Y.Z -m "vX.Y.Z"   # 发布成功后，X.Y.Z 换成 package.json 的 version
+git push origin vX.Y.Z
 ```
 
 - `npm whoami` 报 `E401` 说明 token 失效（npm 收紧 2FA 后旧 token 会批量作废），重新 `npm login`，别以为是被包名占用。`E403` 要求 2FA、`EOTP` 需要用浏览器授权，`--otp` 不被接受。

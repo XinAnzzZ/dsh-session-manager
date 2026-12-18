@@ -105,3 +105,30 @@ test('client host storage writes in order and restores the host copy when a writ
   assert.equal(storage.getItem('k'), 'other shell');
   assert.deepEqual(heard, [['k', 'Changed']]);
 });
+
+test('client host storage treats a rejected write as settled when the host already holds the same value', async () => {
+  let host = { k: '{"version":1,"order":[]}', other: 'old' };
+  const fetcher = async (url, init) => {
+    const reply = (status, body) => ({ ok: status < 300, status, json: async () => body });
+    if (!init.body) return reply(200, { ok: true, data: { ...host } });
+    const body = JSON.parse(init.body);
+    if ((host[body.key] ?? null) !== body.previous) return reply(409, { ok: false, error: 'Changed', data: { ...host } });
+    host = { ...host, [body.key]: body.value };
+    return reply(200, { ok: true });
+  };
+  const storage = await openHostStorage('/route', fetcher);
+  const heard = [];
+  storage.subscribe((key, failure) => heard.push([key, failure?.message ?? null]));
+  // Another shell wrote this exact value after we loaded; our write carries the same payload with a stale `previous`.
+  host = { ...host, k: '{"version":1,"order":["a"]}' };
+  storage.setItem('k', '{"version":1,"order":["a"]}');
+  await storage.refresh();
+  assert.equal(storage.getItem('k'), '{"version":1,"order":["a"]}');
+  assert.deepEqual(heard, [], 'the other shell already wrote this exact value: no rollback and no failure notice');
+  // A genuinely different host value still rolls back and is reported.
+  host = { ...host, k: '{"version":1,"order":["b"]}' };
+  storage.setItem('k', '{"version":1,"order":["c"]}');
+  await storage.refresh();
+  assert.equal(storage.getItem('k'), '{"version":1,"order":["b"]}');
+  assert.deepEqual(heard, [['k', 'Changed']]);
+});

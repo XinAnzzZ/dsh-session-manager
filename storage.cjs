@@ -137,7 +137,12 @@ async function openHostStorage(url, request = (...args) => fetch(...args)) {
     data = { ...data };
     if (value === null) delete data[key]; else data[key] = value;
     queue = queue.then(() => call({ key, value, previous })).catch(async (error) => {
-      try { settle(error.data ?? await call()); } catch (reason) { emit(key, reason); }
+      let fresh;
+      try { fresh = error.data ?? await call(); } catch (reason) { emit(key, reason); emit(key, error); return; }
+      const changed = settle(fresh);
+      // Another shell already holds exactly this value (for example both windows pruning the same derived record):
+      // the host state is what this write asked for, so converge silently instead of reporting a conflict.
+      if ((fresh[key] ?? null) === value) { for (const changedKey of changed) emit(changedKey, null); return; }
       emit(key, error);
     });
   };

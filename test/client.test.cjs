@@ -1325,3 +1325,498 @@ test('native session row slots render alongside rows with bound injected hooks, 
   assert.equal(nodes(row(archivedTree, 'session:archived'), node => node.type === 'test-native-row-action').length, 1);
   assert.equal(nodes(row(archivedTree, 'session:blank'), node => node.type === 'test-native-row-action').length, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Pinned section (docs/prd-pinned-section.md)
+// ---------------------------------------------------------------------------
+const PINNED_KEY = 'dsh.session-manager.pinned';
+const TAGS_KEY = 'dsh.session-manager.tags';
+const pinnedRowsIn = tree => nodes(tree, node => node.props['data-dsm-key']?.startsWith?.('pinned:'));
+const pinnedKeys = tree => pinnedRowsIn(tree).map(node => node.props['data-dsm-key']);
+const pinnedBlock = tree => nodes(tree, node => node.props.className === 'dsmgr-pinned')[0];
+const pinnedPrefs = app => JSON.parse(app.storage.other[PINNED_KEY]);
+
+test('pinned section lists unarchived pinned sessions flat across workspaces, independent of collapse, and never duplicates counts', t => {
+  const state = { ...fixtureState(), sessionFolders: { s1: 'a', s2: 'b' }, expanded: { 'workspace:"w"': false, 'folder:a': false } };
+  const app = setup(t, { state });
+  const statuses = new Map([['s1', { running: true }], ['orphan', { completionUnread: true }]]);
+  const render = (props = {}) => app.render({ useSessionStatus: selector => selector(statuses), ...props });
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1', 'orphan', 'archived', 'blank'];
+  let tree = render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2', 'pinned:s1', 'pinned:orphan']);
+  const block = pinnedBlock(tree);
+  assert.ok(block);
+  assert.equal(block.props.role, 'group');
+  assert.equal(block.props['aria-label'], 'Pinned');
+  assert.equal(nodes(block, node => node.props.className === 'dsmgr-pinned-title')[0].children[0], 'Pinned');
+  assert.equal(nodes(block, node => node.props.className === 'dsmgr-pinned-count')[0].children[0], 3);
+  // The workspace is collapsed, so no tree session rows exist, yet the pinned copies are visible.
+  assert.equal(nodes(tree, node => node.props['data-dsm-key'] === 'session:s1').length, 0);
+  const rowS2 = row(tree, 'pinned:s2');
+  assert.equal(rowS2.props['data-kind'], 'session');
+  assert.equal(rowS2.props['data-pinned'], true);
+  assert.equal(rowS2.props['aria-level'], 1);
+  assert.equal(rowS2.props['aria-selected'], undefined);
+  assert.equal(rowS2.props.className.includes('dsmgr-pinned-row'), true);
+  assert.deepEqual(rowS2.props.style, { paddingLeft: 8 });
+  // No folder icon, no "pinned" pin marker inside the pinned section itself.
+  assert.equal(nodes(rowS2, node => node.props.className === 'dsmgr-folder-icon').length, 0);
+  assert.equal(nodes(rowS2, node => node.props.className === 'dsmgr-pin').length, 0);
+  assert.equal(text(nodes(rowS2, node => node.props.className === 'dsmgr-label')[0]), 'Second');
+  // Activity summaries still count real membership only (s1, s2, orphan) - not the pinned duplicates.
+  const headerMenus = nodes(nodes(tree, node => node.type === 'header')[0], node => node.type === 'native-menu' && node.props.className === 'dsmgr-folder-count');
+  assert.equal(headerMenus[0].props.footer[0].text, 'All workspaces, including ungrouped · Idle 1 · Unarchived sessions 3');
+  // Expanding the workspace shows the same session in the tree too, with its pin marker and original folder position.
+  app.workspaces.value.items[0].sessionIds = ['s1', 's2', 'blank', 'archived', 'orphan'];
+  app.storage.raw = JSON.stringify({ ...JSON.parse(app.storage.raw), expanded: { 'workspace:"w"': true } });
+  app.storage.emit(KEY, null);
+  tree = render();
+  assert.ok(row(tree, 'session:s1'));
+  assert.ok(row(tree, 'session:s2'));
+  assert.ok(row(tree, 'pinned:s1'));
+  assert.ok(nodes(row(tree, 'session:s2'), node => node.props.className === 'dsmgr-pin').length);
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-pinned-count')[0].children[0], 3);
+  // No pins at all: no block, no heading, no divider.
+  app.workspaces.value.pinnedSessionIds = [];
+  tree = render();
+  assert.equal(pinnedBlock(tree), undefined);
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-pinned-divider').length, 0);
+});
+
+test('native list mode never renders the pinned section or writes pinned preferences', t => {
+  const app = setup(t, { mode: 'false' });
+  assert.equal(app.entries.get(WORKSPACES).some(entry => entry.options.priority === -10), false);
+  assert.equal(app.storage.other[PINNED_KEY], undefined);
+});
+
+test('pinned hover card adds the workspace/folder location; ungrouped and workspace-root sessions show the right text', t => {
+  let state = fixtureState();
+  state = model.createFolder(state, { id: 'child', parentId: 'a', workspaceId: 'w', name: 'Child' });
+  state = { ...state, sessionFolders: { s1: 'child' } };
+  const app = setup(t, { state });
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2', 'orphan'];
+  const tree = app.render();
+  const hoverCard = key => nodes(tree, node => node.type === 'native-hovercard' && node.props.anchor?.props['data-dsm-key'] === key)[0];
+  const location = key => {
+    const child = hoverCard(key).props.content.children.filter(Boolean).find(node => node.props.className === 'dsmgr-hover-location');
+    return child.children.join('');
+  };
+  assert.equal(location('pinned:s1'), 'Work / Alpha / Child');
+  assert.equal(location('pinned:s2'), 'Work');
+  assert.equal(location('pinned:orphan'), 'Ungrouped');
+  // The tree copy keeps the existing hover content without an extra location line.
+  assert.equal(hoverCard('session:s1').props.content.children.filter(Boolean).some(node => node.props.className === 'dsmgr-hover-location'), false);
+});
+
+test('pinned section collapses, remembers the state, and never touches the folder store or its undo history', async t => {
+  const app = setup(t);
+  let tree = app.render();
+  const toggle = () => nodes(pinnedBlock(app.render()), node => node.props.className === 'dsmgr-pinned-toggle')[0];
+  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(toggle().props['aria-label'], 'Collapse pinned section');
+  await app.click(toggle());
+  assert.deepEqual(pinnedPrefs(app), { version: 1, collapsed: true, order: [] });
+  assert.equal(app.storage.writes, 0);
+  tree = app.render();
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-pinned-toggle')[0].props['aria-expanded'], false);
+  assert.equal(pinnedKeys(tree).length, 0);
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-pinned-count')[0].children[0], 1);
+  assert.ok(row(tree, 'session:s2'));
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-pinned-divider').length, 1);
+  await app.click(nodes(pinnedBlock(tree), node => node.props.className === 'dsmgr-pinned-toggle')[0]);
+  assert.equal(pinnedPrefs(app).collapsed, false);
+  assert.equal(pinnedKeys(app.render()).length, 1);
+  // Other windows' changes arrive through the host subscription.
+  app.storage.other[PINNED_KEY] = JSON.stringify({ version: 1, collapsed: true, order: [] });
+  app.storage.emit(PINNED_KEY, null);
+  assert.equal(pinnedKeys(app.render()).length, 0);
+  app.storage.other[PINNED_KEY] = JSON.stringify({ version: 1, collapsed: false, order: [] });
+  app.storage.emit(PINNED_KEY, null);
+  assert.deepEqual(pinnedKeys(app.render()), ['pinned:s2']);
+  assert.equal(app.storage.writes, 0);
+  // Turning the tree off in settings returns to the native list and keeps both preference files intact.
+  app.renderToggle().props.onChange(false);
+  assert.equal(app.entries.get(WORKSPACES).some(entry => entry.options.priority === -10), false);
+  assert.equal(app.storage.writes, 0);
+  assert.ok(app.storage.other[PINNED_KEY]);
+});
+
+test('pinned drag reorders one row with an insertion line, keeps tree order and undo untouched, and new pins go first', async t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2', 'orphan'];
+  let tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1', 'pinned:s2', 'pinned:orphan']);
+  const treeOrder = () => nodes(app.render(), node => node.props['data-dsm-key']?.startsWith?.('session:')).map(node => node.props['data-dsm-key']);
+  const before = treeOrder();
+  // Drag s2 to the top half of s1: insertion line above s1, drop places s2 before s1.
+  row(tree, 'pinned:s2').props.onDragStart(event());
+  row(tree, 'pinned:s1').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  tree = app.render();
+  assert.equal(row(tree, 'pinned:s1').props['data-drop-target'], 'before');
+  assert.equal(row(tree, 'pinned:s2').props['data-drop-target'], undefined);
+  row(tree, 'pinned:s1').props.onDrop(event({ clientY: 2 }));
+  assert.deepEqual(pinnedPrefs(app), { version: 1, collapsed: false, order: ['s2', 's1', 'orphan'] });
+  assert.equal(app.storage.writes, 0, 'pinned ordering must not write the folder store');
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2', 'pinned:s1', 'pinned:orphan']);
+  assert.deepEqual(treeOrder(), before, 'tree order is unaffected by pinned ordering');
+  // Drag s2 below orphan (bottom half): placed at the end.
+  row(tree, 'pinned:s2').props.onDragStart(event());
+  row(tree, 'pinned:orphan').props.onDragOver(event({ clientY: 30, dataTransfer: {} }));
+  assert.equal(row(app.render(), 'pinned:orphan').props['data-drop-target'], 'after');
+  row(app.render(), 'pinned:orphan').props.onDrop(event({ clientY: 30 }));
+  assert.deepEqual(pinnedPrefs(app).order, ['s1', 'orphan', 's2']);
+  // Dropping on itself, on an unknown target, or cancelling never changes the order.
+  tree = app.render();
+  const stored = app.storage.other[PINNED_KEY];
+  row(tree, 'pinned:s1').props.onDragStart(event());
+  row(tree, 'pinned:s1').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  row(tree, 'pinned:s1').props.onDrop(event({ clientY: 2 }));
+  row(tree, 'pinned:s1').props.onDragEnd(event());
+  assert.equal(app.storage.other[PINNED_KEY], stored);
+  // Ctrl+Z after pinned ordering does not undo it.
+  row(app.render(), 'pinned:s1').props.onDragStart(event());
+  row(app.render(), 'pinned:s2').props.onDrop(event({ clientY: 30 }));
+  assert.deepEqual(pinnedPrefs(app).order, ['orphan', 's2', 's1']);
+  const afterDrag = app.storage.other[PINNED_KEY];
+  app.tree.props.onKeyDown({ key: 'z', ctrlKey: true, metaKey: false, shiftKey: false, target: { closest: () => null }, preventDefault() {}, stopPropagation() {} });
+  assert.equal(app.storage.other[PINNED_KEY], afterDrag);
+  assert.equal(app.storage.writes, 0);
+  // A newly pinned session (first in the native set, absent from the manual order) goes to the front.
+  app.sessions.value.byId.fresh = { id: 'fresh', title: 'Fresh', displayTitle: 'Fresh', updatedAt: 1 };
+  app.sessions.value.ids.push('fresh');
+  app.workspaces.value.items[0].sessionIds.push('fresh');
+  app.workspaces.value.pinnedSessionIds = ['fresh', 's1', 'orphan', 's2'];
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:fresh', 'pinned:orphan', 'pinned:s2', 'pinned:s1']);
+  assert.deepEqual(pinnedPrefs(app).order, ['orphan', 's2', 's1'], 'viewing a new pin does not rewrite the manual record');
+});
+
+test('pinned membership changes prune unpinned and archived records, keep unknown ids, and re-pinning puts the session first', t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2', 'orphan'];
+  app.storage.other[PINNED_KEY] = JSON.stringify({ version: 1, collapsed: false, order: ['gone', 's1', 's2', 'orphan'] });
+  app.storage.emit(PINNED_KEY, null);
+  assert.deepEqual(pinnedKeys(app.render()), ['pinned:s1', 'pinned:s2', 'pinned:orphan']);
+  assert.equal(app.storage.other[PINNED_KEY].includes('gone'), true, 'unknown ids are not cleaned up');
+  // Unpinning s2 removes its record; the unknown id stays.
+  app.workspaces.value.pinnedSessionIds = ['s1', 'orphan'];
+  let tree = app.render();
+  assert.deepEqual(pinnedPrefs(app).order, ['gone', 's1', 'orphan']);
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1', 'pinned:orphan']);
+  // Re-pinning treats s2 as new: first, ahead of the retained manual order.
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1', 'orphan'];
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2', 'pinned:s1', 'pinned:orphan']);
+  assert.equal(app.storage.other[PINNED_KEY].includes('"s2"'), false, 'a new pin is not written into the manual order until a drag');
+  // Archiving removes the record as well (native archive also unpins).
+  app.workspaces.value.archivedSessionIds = ['archived', 'orphan'];
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1'];
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2', 'pinned:s1']);
+  assert.deepEqual(pinnedPrefs(app).order, ['gone', 's1']);
+  assert.equal(app.storage.writes, 0);
+});
+
+test('pinned section follows the tag filter, hides while searching or without matches, and ignores show-archived', async t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2'];
+  app.storage.other[TAGS_KEY] = JSON.stringify({ version: 1, tags: [
+    { id: 'todo', name: 'TODO', color: '#6366f1', once: false }, { id: 'later', name: 'Later', color: '#ef4444', once: false },
+  ], sessions: { s1: ['todo'], orphan: ['later'] } });
+  app.storage.emit(TAGS_KEY, null);
+  let tree = app.render();
+  const filter = () => nodes(app.render(), node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0];
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1', 'pinned:s2']);
+  filter().props.onSelect('todo');
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1']);
+  assert.equal(nodes(pinnedBlock(tree), node => node.props.className === 'dsmgr-pinned-count')[0].children[0], 1);
+  // Filter active: pinned rows are not draggable and drag start is refused.
+  assert.equal(row(tree, 'pinned:s1').props.draggable, false);
+  let prevented = false;
+  row(tree, 'pinned:s1').props.onDragStart(event({ preventDefault() { prevented = true; } }));
+  assert.equal(prevented, true);
+  // A filter with no pinned match hides the whole block (no title, placeholder or divider).
+  filter().props.onSelect('later');
+  tree = app.render();
+  assert.equal(pinnedBlock(tree), undefined);
+  assert.ok(row(tree, 'session:orphan'));
+  // Clearing the filter restores the section and its full count.
+  await app.click(button(tree, 'Clear tag filter'));
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1', 'pinned:s2']);
+  // Opening search hides the pinned section even before any query is typed; closing brings it back.
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  assert.equal(pinnedBlock(tree), undefined);
+  const input = nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0];
+  input.props.onChange({ target: { value: 'Second' } });
+  assert.equal(pinnedBlock(app.render()), undefined);
+  await app.click(button(app.render(), 'Close'));
+  assert.deepEqual(pinnedKeys(app.render()), ['pinned:s1', 'pinned:s2']);
+  // Showing archived only affects the tree.
+  await app.click(button(app.render(), 'Archived'));
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s1', 'pinned:s2']);
+  assert.ok(row(tree, 'session:archived'));
+});
+
+test('clicking a pinned row opens the session, clears tree multi-selection, and its menu exposes the session actions', async t => {
+  const app = setup(t);
+  let tree = app.render();
+  // Ctrl-click two tree rows to build a tree multi-selection.
+  row(tree, 'session:s1').props.onClick(event({ ctrlKey: true }));
+  row(app.render(), 'session:s2').props.onClick(event({ ctrlKey: true }));
+  tree = app.render();
+  assert.ok(nodes(tree, node => node.props.className?.includes?.('dsmgr-selected')).length > 1);
+  await app.click(row(tree, 'pinned:s2'), { ctrlKey: true });
+  assert.deepEqual(app.calls.at(-1), ['openSession', 's2']);
+  tree = app.render();
+  assert.equal(nodes(tree, node => node.props.className?.includes?.('dsmgr-selected')).length, 0);
+  // Pinned row's own "More actions" menu offers the session actions in the PRD order.
+  const menu = nodes(row(tree, 'pinned:s2'), node => node.type === 'native-menu')[0];
+  assert.deepEqual(menu.props.items.map(item => item.id), ['unpin', 'rename', 'tags', 'archive']);
+  // Rename and archive delegate to the native adapter with the same session id.
+  menu.props.onSelect('rename');
+  assert.deepEqual(app.calls.find(call => call[0] === 'rename'), ['rename', 's2', 'Second']);
+  await app.click(button(app.render(), 'Archive'));
+  assert.deepEqual(app.calls.find(call => call[0] === 'archive-native'), ['archive-native', 's2']);
+  // Unpin goes through the native uiWorkspace.
+  tree = app.render();
+  nodes(row(tree, 'pinned:s2'), node => node.type === 'native-menu')[0].props.onSelect('unpin');
+  await flush();
+  assert.deepEqual(app.calls.find(call => call[0] === 'unpinSession'), ['unpinSession', 's2']);
+});
+
+test('only pinned rows offer a hover crosshair button, placed right of More, that locates the tree copy without opening the session', async t => {
+  const app = setup(t, { contextMenus: true });
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1'];
+  let tree = app.render();
+  const locateButton = (root, key) => nodes(row(root, key), node => node.type === 'button' && node.props['aria-label'] === 'Locate in tree')[0];
+  assert.ok(locateButton(tree, 'pinned:s2'), 'pinned rows have a crosshair');
+  assert.equal(locateButton(tree, 'pinned:s2').props.title, 'Locate in tree');
+  assert.equal(locateButton(tree, 'pinned:s2').props.type, 'button');
+  // It sits right after the native More trigger and ahead of the plugin's quick archive button.
+  const actions = nodes(row(tree, 'pinned:s2'), node => node.props.className === 'dsmgr-actions')[0];
+  assert.deepEqual(actions.children.filter(Boolean).map(node => node.type === 'native-factory' ? node.props.name : node.props['aria-label']),
+    ['contextMenu.button', 'Locate in tree', 'Archive']);
+  // The tree copy, including a search result, never repeats the button.
+  assert.equal(locateButton(tree, 'session:s2'), undefined);
+  assert.equal(nodes(tree, node => node.props['aria-label'] === 'Locate in tree' && node.props['data-dsm-key'] !== undefined).length, 0);
+  // Drafts, archived rows and folders get no crosshair.
+  assert.equal(nodes(row(tree, 'session:blank'), node => node.props['aria-label'] === 'Locate in tree').length, 0);
+  await app.click(button(app.render(), 'Archived'));
+  tree = app.render();
+  assert.equal(nodes(row(tree, 'session:archived'), node => node.props['aria-label'] === 'Locate in tree').length, 0);
+  assert.equal(nodes(row(tree, 'folder:a'), node => node.props['aria-label'] === 'Locate in tree').length, 0);
+  await app.click(button(tree, 'Hide archived'));
+  // With a tag filter active the pinned crosshair clears the filter, reveals the tree row, and never opens the session.
+  app.storage.other[TAGS_KEY] = JSON.stringify({ version: 1, tags: [{ id: 'todo', name: 'TODO', color: '#6366f1', once: false }], sessions: { s2: ['todo'] } });
+  app.storage.emit(TAGS_KEY, null);
+  tree = app.render();
+  nodes(tree, node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0].props.onSelect('todo');
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2']);
+  await app.click(locateButton(tree, 'pinned:s2'));
+  tree = app.render();
+  assert.equal(app.calls.some(call => call[0] === 'openSession'), false, 'locating must not open the session');
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-filter-chip').length, 0);
+  assert.ok(app.calls.some(call => call[0] === 'scroll' && call[1].includes('session:s2')));
+  assert.equal(app.calls.filter(call => call[0] === 'focus').at(-1)[1], '[data-dsm-key="session:s2"]');
+  assert.equal(row(tree, 'session:s2').props.className.includes('dsmgr-flash'), true);
+  assert.equal(row(tree, 'pinned:s2').props.className.includes('dsmgr-flash'), false);
+  // With search open and typing, the pinned section hides; its crosshair still targets the tree copy.
+  await app.click(button(tree, 'Search sessions'));
+  nodes(app.render(), node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0].props.onChange({ target: { value: 'Second' } });
+  tree = app.render();
+  assert.equal(pinnedBlock(tree), undefined);
+  assert.equal(nodes(tree, node => node.type === 'button' && node.props['aria-label'] === 'Locate in tree').length, 0);
+});
+
+test('locate in tree clears search and tag filter, expands ancestors and pagination, scrolls, focuses and briefly highlights without opening', async t => {
+  let state = fixtureState();
+  const sessionFolders = { s2: 'a' };
+  for (let i = 1; i <= 6; i++) sessionFolders['p' + i] = 'a';
+  state = { ...state, sessionFolders, expanded: { 'workspace:"w"': false, 'folder:a': false, 'folder:b': false } };
+  const app = setup(t, { state });
+  // Seven pinned sessions share folder a: s2 is the oldest, so it sits beyond the default five-seat page.
+  for (let i = 1; i <= 6; i++) {
+    const id = 'p' + i;
+    app.sessions.value.ids.push(id);
+    app.sessions.value.byId[id] = { id, title: id, displayTitle: id, updatedAt: 100 - i };
+    app.workspaces.value.items[0].sessionIds.push(id);
+  }
+  app.sessions.value.byId.s2.updatedAt = 1;
+  app.workspaces.value.pinnedSessionIds = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 's2'];
+  app.storage.other[TAGS_KEY] = JSON.stringify({ version: 1, tags: [{ id: 'todo', name: 'TODO', color: '#6366f1', once: false }], sessions: { s2: ['todo'] } });
+  app.storage.emit(TAGS_KEY, null);
+  let tree = app.render();
+  assert.equal(nodes(tree, node => node.props['data-dsm-key'] === 'session:s2').length, 0, 's2 starts beyond the first page');
+  // Activate the tag filter: only the tagged pinned session remains in the section.
+  nodes(tree, node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0].props.onSelect('todo');
+  tree = app.render();
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2']);
+  // Hold the pinned row's crosshair button, then open search and type a query (the pinned section hides).
+  const pinnedLocate = nodes(row(tree, 'pinned:s2'), node => node.type === 'button' && node.props['aria-label'] === 'Locate in tree')[0];
+  assert.ok(pinnedLocate);
+  await app.click(button(tree, 'Search sessions'));
+  nodes(app.render(), node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0].props.onChange({ target: { value: 'Second' } });
+  tree = app.render();
+  assert.equal(pinnedBlock(tree), undefined);
+  // Locating clears both the open search and the tag filter, expands ancestors and the page, and reveals the tree copy.
+  await app.click(pinnedLocate);
+  tree = app.render();
+  assert.equal(app.calls.some(call => call[0] === 'openSession'), false);
+  assert.deepEqual(JSON.parse(app.storage.raw).expanded, { 'workspace:"w"': true, 'folder:a': true, 'folder:b': false });
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-filter-chip').length, 0);
+  assert.equal(nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions').length, 0);
+  assert.ok(app.calls.some(call => call[0] === 'scroll' && call[1].includes('session:s2')));
+  assert.ok(app.calls.some(call => call[0] === 'focus' && call[1].includes('session:s2')));
+  assert.equal(row(tree, 'session:s2').props.className.includes('dsmgr-flash'), true);
+  assert.equal(row(tree, 'pinned:s2').props.className.includes('dsmgr-flash'), false);
+  // Locate missing: a pinned session absent from the tree reports the dedicated message and does not open.
+  app.sessions.value.byId.ghost = { id: 'ghost', title: 'Ghost', displayTitle: 'Ghost', updatedAt: 1 };
+  app.workspaces.value.pinnedSessionIds = ['ghost'];
+  tree = app.render();
+  const scrolls = app.calls.filter(call => call[0] === 'scroll').length;
+  await app.click(nodes(row(tree, 'pinned:ghost'), node => node.type === 'button' && node.props['aria-label'] === 'Locate in tree')[0]);
+  tree = app.render();
+  assert.match(text(tree), /Session not found in the tree/);
+  assert.equal(app.calls.filter(call => call[0] === 'scroll').length, scrolls);
+  assert.equal(app.calls.some(call => call[0] === 'openSession'), false);
+});
+
+test('native context menus no longer expose locate-in-tree, and the native row opener targets the pinned copy', async t => {
+  const app = setup(t, { contextMenus: true });
+  let tree = app.render();
+  assert.equal(app.menuContributions.some(contribution => contribution.id === 'dsmgr.session.locate'), false);
+  const sessionContributions = app.menuContributions.filter(contribution => contribution.target === 'session');
+  assert.deepEqual(sessionContributions.map(contribution => contribution.id), ['dsmgr.session.tags']);
+  for (const contribution of sessionContributions) {
+    const items = contribution.resolve({ sessionId: 's1', displayTitle: 'First' });
+    assert.equal(items.some(item => item.id === 'locateInTree' || /locate/i.test(item.label)), false);
+  }
+  row(tree, 'pinned:s2').props.onMouseDown(event());
+  row(tree, 'pinned:s2').props.onContextMenu(event({ clientX: 12, clientY: 34 }));
+  assert.deepEqual(app.calls.find(call => call[0] === 'openMenu'), ['openMenu', { kind: 'session', value: { sessionId: 's2', displayTitle: 'Second' } }, 'dsmgr:pinned:s2', 12, 34]);
+  // The native More button on a pinned row uses the factory with the pinned opener.
+  const factory = nodes(row(tree, 'pinned:s2'), node => node.type === 'native-factory')[0];
+  assert.equal(factory.props.name, 'contextMenu.button');
+  assert.equal(factory.props.opener, 'dsmgr:pinned:s2');
+  assert.equal(factory.props.target.kind, 'session');
+});
+
+test('unpinning moves focus to the next pinned row, then the previous one, and back to the tree row when the section disappears', async t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2', 'orphan'];
+  let tree = app.render();
+  const focusCalls = () => app.calls.filter(call => call[0] === 'focus').map(call => call[1]);
+  // Middle row: next row wins.
+  row(tree, 'pinned:s2').props.onFocus();
+  nodes(row(tree, 'pinned:s2'), node => node.type === 'native-menu')[0].props.onSelect('unpin');
+  await flush();
+  app.workspaces.value.pinnedSessionIds = ['s1', 'orphan'];
+  tree = app.render();
+  assert.equal(focusCalls().at(-1), '[data-dsm-key="pinned:orphan"]');
+  // Last row: previous row wins.
+  row(tree, 'pinned:orphan').props.onFocus();
+  nodes(row(tree, 'pinned:orphan'), node => node.type === 'native-menu')[0].props.onSelect('unpin');
+  await flush();
+  app.workspaces.value.pinnedSessionIds = ['s1'];
+  tree = app.render();
+  assert.equal(focusCalls().at(-1), '[data-dsm-key="pinned:s1"]');
+  // Sole pinned row: the section disappears and focus falls back to the tree copy.
+  row(tree, 'pinned:s1').props.onFocus();
+  nodes(row(tree, 'pinned:s1'), node => node.type === 'native-menu')[0].props.onSelect('unpin');
+  await flush();
+  app.workspaces.value.pinnedSessionIds = [];
+  tree = app.render();
+  assert.equal(pinnedBlock(tree), undefined);
+  assert.equal(focusCalls().at(-1), '[data-dsm-key="session:s1"]');
+  // A pin-set change that leaves the focused row pinned does not move focus.
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2'];
+  tree = app.render();
+  row(tree, 'pinned:s1').props.onFocus();
+  const count = focusCalls().length;
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2', 'orphan'];
+  app.render();
+  assert.equal(focusCalls().length, count);
+  // Focus parked in an unrelated widget (the composer) is never pulled into the sidebar by a remote unpin.
+  row(app.render(), 'pinned:s1').props.onFocus();
+  const previousActive = global.document.activeElement;
+  global.document.activeElement = { tagName: 'TEXTAREA', closest: () => null };
+  try {
+    app.workspaces.value.pinnedSessionIds = ['s2'];
+    app.render();
+    assert.equal(focusCalls().length, count);
+  } finally { global.document.activeElement = previousActive; }
+  // Archiving from the pinned menu moves focus to the surviving neighbor, never revealing the archived tree copy.
+  app.workspaces.value.pinnedSessionIds = ['s1', 's2'];
+  tree = app.render();
+  row(tree, 'pinned:s1').props.onFocus();
+  nodes(row(tree, 'pinned:s1'), node => node.type === 'native-menu')[0].props.onSelect('archive');
+  await flush();
+  app.workspaces.value.pinnedSessionIds = ['s2'];
+  app.workspaces.value.archivedSessionIds = ['archived', 's1'];
+  app.render();
+  assert.equal(focusCalls().length, count + 1);
+  assert.equal(focusCalls().at(-1), '[data-dsm-key="pinned:s2"]');
+});
+
+test('corrupt pinned preferences fall back to native order, expanded, pause writes, and report the problem', async t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1'];
+  app.storage.other[PINNED_KEY] = '{broken';
+  app.storage.emit(PINNED_KEY, null);
+  assert.equal(app.errors.length, 1);
+  let tree = app.render();
+  assert.ok(nodes(tree, node => node.props.role === 'alert' && text(node).includes('Pinned section preferences could not be read')).length);
+  assert.deepEqual(pinnedKeys(tree), ['pinned:s2', 'pinned:s1'], 'native pin order, default expanded');
+  // Collapse and drag are refused without overwriting the corrupt value.
+  await app.click(nodes(pinnedBlock(tree), node => node.props.className === 'dsmgr-pinned-toggle')[0]);
+  assert.equal(app.storage.other[PINNED_KEY], '{broken');
+  assert.match(text(app.render()), /Operation failed: Pinned section preferences could not be read/);
+  row(app.render(), 'pinned:s2').props.onDragStart(event());
+  row(app.render(), 'pinned:s1').props.onDrop(event({ clientY: 30 }));
+  assert.equal(app.storage.other[PINNED_KEY], '{broken');
+  // A structurally invalid value is treated the same way.
+  app.storage.other[PINNED_KEY] = JSON.stringify({ version: 1, collapsed: 'yes', order: [] });
+  app.storage.emit(PINNED_KEY, null);
+  tree = app.render();
+  assert.ok(nodes(tree, node => node.props.role === 'alert' && text(node).includes('Pinned section preferences could not be read')).length);
+  // A later valid value from another window restores normal operation.
+  app.storage.other[PINNED_KEY] = JSON.stringify({ version: 1, collapsed: true, order: ['s1', 's2'] });
+  app.storage.emit(PINNED_KEY, null);
+  tree = app.render();
+  assert.equal(nodes(tree, node => node.props.role === 'alert' && text(node).includes('Pinned section preferences could not be read')).length, 0);
+  assert.equal(pinnedKeys(tree).length, 0);
+  assert.equal(app.storage.writes, 0);
+});
+
+test('keyboard navigation runs continuously from pinned rows into the tree; F2 renames and Enter opens pinned sessions', async t => {
+  const app = setup(t);
+  app.workspaces.value.pinnedSessionIds = ['s2', 's1'];
+  const tree = app.render();
+  const root = tree.props.ref.current;
+  const keys = ['pinned:s2', 'pinned:s1', 'workspace', 'session:s1'];
+  const elements = keys.map(key => ({ dataset: { dsmKey: key }, focused: 0, clicked: 0,
+    focus() { this.focused++; app.calls.push(['focusEl', key]); },
+    click() { this.clicked++; if (key.startsWith('pinned:')) row(app.tree, key).props.onClick(event()); },
+    closest(selector) { return selector === '[role=treeitem]' || selector === '[data-dsm-key]' ? this : null; } }));
+  root.querySelectorAll = () => elements;
+  const key = (name, index, extra = {}) => tree.props.onKeyDown({ key: name, target: elements[index],
+    ctrlKey: false, metaKey: false, shiftKey: false, preventDefault() {}, stopPropagation() {}, ...extra });
+  key('ArrowDown', 0); assert.equal(elements[1].focused, 1);
+  key('ArrowDown', 1); assert.equal(elements[2].focused, 1);
+  key('End', 0); assert.equal(elements[3].focused, 1);
+  key('Home', 3); assert.equal(elements[0].focused, 1);
+  key('ArrowUp', 0); assert.equal(elements[0].focused, 2, 'clamped at the first row');
+  // F2 on a pinned row renames the same session via the native adapter.
+  key('F2', 0);
+  assert.deepEqual(app.calls.find(call => call[0] === 'rename'), ['rename', 's2', 'Second']);
+  // Enter activates the focused pinned row, which opens the session.
+  key('Enter', 1);
+  await flush();
+  assert.deepEqual(app.calls.at(-1), ['openSession', 's1']);
+});
