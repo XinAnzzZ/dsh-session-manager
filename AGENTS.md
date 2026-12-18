@@ -56,6 +56,7 @@ npm pack --dry-run --json --ignore-scripts
 - 原生行扩展位置（`sidebar.workspaces.session.row.action`、`sidebar.session.row.leading`、`sidebar.session.row.trailing`、`sidebar.session.row.hover`）由原生 `ui-workspace` 声明，树通过 `ctx.slots.entriesOfSlot()` 读取赢家条目并手动绑定 props 渲染；不要尝试用 `slots.register` 重声明这些子 slot（会抛 already declared），也不要依赖只在 root 可用的 `renderSlot`。旧的 `sidebar.workspaces.session.menu.item` 外部条目仍不渲染。
 - 客户端 primitives 的 API 会随版本增删且不报错。升级 DSH 后先跑一遍测试和 `ui-regression.test.cjs` 的锚点断言，别等用户报告弹窗位置不对。
 - 打开、新建、重命名、归档、恢复、置顶会话一律走原生接口，插件不自己改会话数据。
+- 工作区排序走 `ctx.workspaces.insertBefore`（Host 持久化的 registry 顺序），拖拽权限由侧栏 slot 标准 prop `useWorkspaceAccess(workspaceId, 'workspace/insertBefore')` 决定；两者缺失时禁用工作区拖拽。插件不保存第二份工作区顺序。`useWorkspaceAccess` 是 hook，必须在按 workspaceId 挂载的独立组件（`WorkspaceAccess`）里调用，不能放进列表 map，否则工作区增删会改变 Tree 的 hook 顺序。
 
 ## 约束
 

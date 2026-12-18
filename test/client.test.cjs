@@ -252,6 +252,7 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
     tree = view.render(registered.component, { wide: true, expandSidebar() { calls.push(['expand']); },
       useSessionStatus: selector => { assert.equal(typeof selector, 'function'); return selector(new Map()); },
       usePanelInfo: selector => { assert.equal(typeof selector, 'function'); return selector({ activePanelId: null }); },
+      useWorkspaceAccess: () => true,
       renderFactorySlot: (name, owner, options) => view.React.createElement('native-factory', { name, ...owner, options }),
       ...(menuBindings ? { useContextMenu: () => menuBindings } : {}), ...props });
     return tree;
@@ -1819,4 +1820,217 @@ test('keyboard navigation runs continuously from pinned rows into the tree; F2 r
   key('Enter', 1);
   await flush();
   assert.deepEqual(app.calls.at(-1), ['openSession', 's1']);
+});
+
+// Workspace ordering is owned by the native registry: these tests mock ctx.workspaces.insertBefore only.
+const wsRow = (tree, path) => {
+  const match = nodes(tree, node => node.props.className === 'dsmgr-row dsmgr-workspace' && node.props.title === path)[0];
+  assert.ok(match, `Expected workspace row ${path}`);
+  return match;
+};
+const threeWorkspaces = app => {
+  app.workspaces.value.items = [
+    { workspaceId: 'a', path: 'E:/a', title: 'Alpha', sessionIds: [] },
+    { workspaceId: 'b', path: 'E:/b', title: 'Beta', sessionIds: ['s1'] },
+    { workspaceId: 'c', path: 'E:/c', title: 'Gamma', sessionIds: ['s2'] },
+  ];
+};
+
+test('workspace drag reorders through ctx.workspaces.insertBefore with before/after anchors and no plugin writes', async t => {
+  const app = setup(t);
+  threeWorkspaces(app);
+  const reorders = [];
+  app.workspaces.insertBefore = async (...args) => { reorders.push(args); };
+  let tree = app.render();
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, true);
+  // Drop on the top half: insertion line above the target. Dropping a before b is already its position: no call.
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/b').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/b').props['data-drop-target'], 'before');
+  assert.equal(wsRow(tree, 'E:/a').props['data-drop-target'], undefined);
+  wsRow(tree, 'E:/b').props.onDrop(event({ clientY: 2 }));
+  await flush();
+  assert.deepEqual(reorders, [], 'dropping in place is a no-op');
+  // Bottom half of b: a moves after b, anchored on the next real workspace c.
+  tree = app.render();
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/b').props.onDragOver(event({ clientY: 30, dataTransfer: {} }));
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/b').props['data-drop-target'], 'after');
+  wsRow(tree, 'E:/b').props.onDrop(event({ clientY: 30 }));
+  await flush();
+  assert.deepEqual(reorders, [['a', 'c']]);
+  assert.equal(app.storage.writes, 0, 'native workspace ordering must not write the folder store');
+  assert.deepEqual(Object.keys(app.storage.other), [], 'the plugin keeps no second workspace order');
+  // After the last workspace the native call gets no anchor (append).
+  reorders.length = 0;
+  tree = app.render();
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/c').props.onDragOver(event({ clientY: 30, dataTransfer: {} }));
+  wsRow(tree, 'E:/c').props.onDrop(event({ clientY: 30 }));
+  await flush();
+  assert.deepEqual(reorders, [['a']]);
+  // Before the first workspace: plain before anchor.
+  reorders.length = 0;
+  tree = app.render();
+  wsRow(tree, 'E:/c').props.onDragStart(event());
+  wsRow(tree, 'E:/a').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  wsRow(tree, 'E:/a').props.onDrop(event({ clientY: 2 }));
+  await flush();
+  assert.deepEqual(reorders, [['c', 'a']]);
+  // The rendered order follows the native list order; the plugin never reorders it locally.
+  const [a, b, c] = app.workspaces.value.items;
+  app.workspaces.set({ ...app.workspaces.value, items: [b, c, a] });
+  tree = app.render();
+  assert.deepEqual(nodes(tree, node => node.props.className === 'dsmgr-row dsmgr-workspace' && node.props.title).map(node => node.props.title),
+    ['E:/b', 'E:/c', 'E:/a']);
+  // Same-row drop, dropping without a preceding drag, and cancelling with drag end never call the command.
+  reorders.length = 0;
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/a').props.onDragOver(event({ clientY: 30, dataTransfer: {} }));
+  wsRow(tree, 'E:/a').props.onDrop(event({ clientY: 30 }));
+  wsRow(tree, 'E:/a').props.onDragEnd(event());
+  wsRow(tree, 'E:/c').props.onDrop(event({ clientY: 2 }));
+  await flush();
+  assert.deepEqual(reorders, []);
+  // Hover then cancel: the insertion line disappears and nothing is persisted.
+  wsRow(tree, 'E:/b').props.onDragStart(event());
+  wsRow(tree, 'E:/c').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/c').props['data-drop-target'], 'before');
+  wsRow(tree, 'E:/b').props.onDragEnd(event());
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/c').props['data-drop-target'], undefined);
+  assert.deepEqual(reorders, []);
+  assert.equal(app.errors.length, 0);
+  assert.equal(app.storage.writes, 0);
+});
+
+test('session drags still move into workspace rows; workspace drags never move sessions and ignore ungrouped', async t => {
+  const app = setup(t, { state: { ...fixtureState(), sessionFolders: { s1: 'a' } } });
+  const reorders = [];
+  app.workspaces.insertBefore = async (...args) => { reorders.push(args); };
+  let tree = app.render();
+  // A session dragged onto the workspace row still moves to that workspace's root (existing dropProps path).
+  row(tree, 'session:s1').props.onDragStart(event());
+  wsRow(tree, 'E:/work').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/work').props['data-drop-target'], 'into');
+  wsRow(tree, 'E:/work').props.onDrop(event({ clientY: 2 }));
+  assert.deepEqual(JSON.parse(app.storage.raw).sessionFolders, {});
+  assert.equal(app.storage.writes, 1);
+  assert.deepEqual(reorders, []);
+  // A workspace drag over a folder or session row does not move anything and does not call the native command.
+  tree = app.render();
+  wsRow(tree, 'E:/work').props.onDragStart(event());
+  row(tree, 'folder:a').props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  row(tree, 'folder:a').props.onDrop(event({ clientY: 2 }));
+  assert.equal(app.storage.writes, 1);
+  assert.deepEqual(JSON.parse(app.storage.raw).sessionFolders, {});
+  assert.deepEqual(reorders, []);
+  // The ungrouped bucket is not a real workspace: never a workspace drag source or reorder target.
+  const ungrouped = nodes(tree, node => node.props.className === 'dsmgr-row dsmgr-workspace' && !node.props.title)[0];
+  assert.ok(ungrouped);
+  assert.equal(ungrouped.props.draggable, undefined);
+  ungrouped.props.onDragOver(event({ clientY: 2, dataTransfer: {} }));
+  ungrouped.props.onDrop(event({ clientY: 2 }));
+  assert.deepEqual(reorders, []);
+  wsRow(tree, 'E:/work').props.onDragEnd(event());
+  assert.equal(app.errors.length, 0);
+});
+
+test('workspace rows reorder only when native insertBefore and per-workspace access allow it', async t => {
+  const app = setup(t);
+  threeWorkspaces(app);
+  const reorders = [];
+  app.workspaces.insertBefore = async (...args) => { reorders.push(args); };
+  // No access hook in this shell: rows are not draggable and drag start is refused.
+  let tree = app.render({ useWorkspaceAccess: undefined });
+  for (const path of ['E:/a', 'E:/b', 'E:/c']) assert.equal(wsRow(tree, path).props.draggable, false);
+  let prevented = false;
+  wsRow(tree, 'E:/a').props.onDragStart(event({ preventDefault() { prevented = true; } }));
+  assert.equal(prevented, true);
+  wsRow(tree, 'E:/b').props.onDrop(event({ clientY: 2 }));
+  await flush();
+  assert.deepEqual(reorders, []);
+  // Hook present but command missing (older shell): still disabled.
+  delete app.workspaces.insertBefore;
+  tree = app.render({ useWorkspaceAccess: () => true });
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, false);
+  // Per-workspace access: the native hook decides which rows can be dragged.
+  app.workspaces.insertBefore = async (...args) => { reorders.push(args); };
+  const asked = [];
+  tree = app.render({ useWorkspaceAccess: (id, action) => { asked.push([id, action]); return id !== 'a'; } });
+  assert.deepEqual(asked.sort(), [['a', 'workspace/insertBefore'], ['b', 'workspace/insertBefore'], ['c', 'workspace/insertBefore']]);
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, false);
+  assert.equal(wsRow(tree, 'E:/b').props.draggable, true);
+  assert.equal(wsRow(tree, 'E:/c').props.draggable, true);
+  // A denied row cannot start a drag; dropping onto another row does nothing.
+  prevented = false;
+  wsRow(tree, 'E:/a').props.onDragStart(event({ preventDefault() { prevented = true; } }));
+  assert.equal(prevented, true);
+  wsRow(tree, 'E:/c').props.onDragOver(event({ clientY: 30, dataTransfer: {} }));
+  wsRow(tree, 'E:/c').props.onDrop(event({ clientY: 30 }));
+  await flush();
+  assert.deepEqual(reorders, []);
+});
+
+test('workspace reordering is disabled while filtering or searching and reports native rejections', async t => {
+  const app = setup(t);
+  threeWorkspaces(app);
+  app.storage.other[TAGS_KEY] = JSON.stringify({ version: 1,
+    tags: [{ id: 'todo', name: 'TODO', color: '#6366f1', once: false }], sessions: { s1: ['todo'] } });
+  app.storage.emit(TAGS_KEY, null);
+  let reject = false;
+  app.workspaces.insertBefore = async () => { if (reject) throw new Error('reorder rejected'); };
+  let tree = app.render();
+  // Search mode: workspace dragging is off.
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, false);
+  await app.click(button(tree, 'Close'));
+  // Tag filter: only the matching workspace remains, and it cannot be dragged.
+  const filter = () => nodes(app.render(), node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0];
+  filter().props.onSelect('todo');
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/b').props.draggable, false);
+  filter().props.onSelect('todo');
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/b').props.draggable, true);
+  // A rejected native call is reported and shown, and the tree recovers for the next drag.
+  reject = true;
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/b').props.onDrop(event({ clientY: 30 }));
+  await flush();
+  assert.equal(app.errors.length, 1);
+  assert.match(text(app.render()), /Operation failed: reorder rejected/);
+  reject = false;
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, true);
+});
+
+test('a pending native workspace reorder locks further workspace drags until it settles', async t => {
+  const app = setup(t);
+  threeWorkspaces(app);
+  const calls = [];
+  let release;
+  app.workspaces.insertBefore = (...args) => { calls.push(args); return new Promise(resolve => { release = resolve; }); };
+  let tree = app.render();
+  wsRow(tree, 'E:/a').props.onDragStart(event());
+  wsRow(tree, 'E:/c').props.onDrop(event({ clientY: 30 }));
+  assert.equal(calls.length, 1);
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, false);
+  assert.equal(wsRow(tree, 'E:/b').props.draggable, false);
+  let prevented = false;
+  wsRow(tree, 'E:/a').props.onDragStart(event({ preventDefault() { prevented = true; } }));
+  assert.equal(prevented, true);
+  wsRow(tree, 'E:/c').props.onDrop(event({ clientY: 30 }));
+  assert.equal(calls.length, 1, 'no second reorder while one is in flight');
+  release();
+  await flush();
+  await flush();
+  tree = app.render();
+  assert.equal(wsRow(tree, 'E:/a').props.draggable, true);
 });

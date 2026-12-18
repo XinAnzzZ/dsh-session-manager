@@ -105,3 +105,18 @@ test('the crosshair locate button lives only in pinned row hover actions, after 
   assert.match(source, /function locateInTree\(id\) \{/);
   assert.match(source, /\.dsmgr-row:hover>\.dsmgr-actions,\.dsmgr-row:focus-within>\.dsmgr-actions,\.dsmgr-actions:has\(\[aria-expanded=true\]\)\{display:inline-flex\}/);
 });
+
+test('workspace reordering delegates to the native registry and per-workspace access hook, keeping no plugin order', () => {
+  // Order lives in the native workspace registry: the plugin calls insertBefore and stores nothing of its own.
+  assert.match(source, /hook\(workspaceId, 'workspace\/insertBefore'\)/);
+  assert.match(source, /const workspaceAccess = typeof useWorkspaceAccess === 'function' \? useWorkspaceAccess : null;/);
+  assert.match(source, /typeof ctx\.workspaces\?\.insertBefore === 'function'/);
+  assert.match(source, /ctx\.workspaces\.insertBefore\(id\) : ctx\.workspaces\.insertBefore\(id, beforeId\)/);
+  assert.doesNotMatch(source, /WORKSPACE_ORDER_KEY|workspace-order|workspaceOrder/);
+  // Workspace drags are separate from session/folder drags so they never reach model.moveItems.
+  assert.match(source, /const workspaceDragProps = \(workspaceId, reorderable\) => \(\{/);
+  assert.match(source, /application\/x-dsh-session-manager-workspace/);
+  assert.match(source, /if \(!workspaceDrag\) \{ base\.onDrop\(event\); return; \}/);
+  // The native access hook is called from its own component so the tree's hook order stays fixed.
+  assert.match(source, /function WorkspaceAccess\(\{ hook, workspaceId, render \}\) \{\s*return render\(Boolean\(hook\(workspaceId, 'workspace\/insertBefore'\)\)\);\s*\}/);
+});

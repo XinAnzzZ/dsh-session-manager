@@ -936,7 +936,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       let storage, store;
       const source = (service) => ({ subscribe: (listener) => service.list.subscribe(listener), getSnapshot: () => service.list.getSnapshot() });
       const sessionSource = source(ctx.sessions), workspaceSource = source(ctx.workspaces);
-      let adapter, dragging = null, pinnedDrag = null, disposeTree;
+      let adapter, dragging = null, pinnedDrag = null, workspaceDrag = null, disposeTree;
       let searchRequest = 0;
       const searchListeners = new Set();
       const searchSource = { subscribe: (listener) => { searchListeners.add(listener); return () => searchListeners.delete(listener); },
@@ -1023,8 +1023,13 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         if (!request) return null;
         return h(WorkspaceDialog, { key: request.action + '/' + request.workspaceId, request, workspaces, rename, remove, settle, t });
       }
+      // The native access hook is keyed by workspace id and reads a React store, so each row gets its own component
+      // instance; calling it inside the Tree's list map would change the Tree's hook order when workspaces come and go.
+      function WorkspaceAccess({ hook, workspaceId, render }) {
+        return render(Boolean(hook(workspaceId, 'workspace/insertBefore')));
+      }
       function Tree(props) {
-        const { wide, expandSidebar, useSessionStatus, usePanelInfo, renderFactorySlot, useContextMenu } = props;
+        const { wide, expandSidebar, useSessionStatus, usePanelInfo, renderFactorySlot, useContextMenu, useWorkspaceAccess } = props;
         // Native row entries receive the root standard props the renderer supplied to this slot, without the plugin's own t.
         const standard = { ...props };
         delete standard.t;
@@ -1075,6 +1080,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const rootRef = React.useRef(null), pickerAnchor = React.useRef(null);
         const [pickerOpen, setPickerOpen] = React.useState(false);
         const normalizedQuery = query.trim(), q = normalizedQuery.toLowerCase();
+        const [workspaceDrop, setWorkspaceDrop] = React.useState(null);
+        const workspaceAccess = typeof useWorkspaceAccess === 'function' ? useWorkspaceAccess : null;
+        // Workspace order belongs to the native registry: only reorder when both the command and the access hook exist.
+        const canReorderWorkspaces = workspaceAccess !== null && typeof ctx.workspaces?.insertBefore === 'function';
+        const workspaceReorderLocked = busy || filterTag !== null || searchOpen || q !== '';
         // Native context menus are contributed while this tree is mounted; the old shell keeps its own Actions menu.
         React.useEffect(() => {
           if (!menu) return;
@@ -1298,6 +1308,69 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             },
           };
         };
+        // Workspace ordering calls the native registry (ctx.workspaces.insertBefore); it never touches the folder store.
+        // A workspace drag only computes a before/after anchor from the full native order, never from the filtered view.
+        function moveWorkspace(id, beforeId) {
+          if (busy) return;
+          safe(() => beforeId === undefined ? ctx.workspaces.insertBefore(id) : ctx.workspaces.insertBefore(id, beforeId))();
+        }
+        const workspaceZone = (event) => {
+          const r = event.currentTarget.getBoundingClientRect();
+          return event.clientY - r.top < r.height / 2 ? 'before' : 'after';
+        };
+        // Session and folder drags keep the existing "move into" behaviour; workspace drags use the top/bottom half.
+        const workspaceRowDropProps = (group, canReorder) => {
+          const target = workspaceKey(group.workspaceId);
+          const base = dropProps(target, group.workspaceId);
+          return {
+            ...base,
+            'data-drop-target': workspaceDrop?.id === group.workspaceId ? workspaceDrop.zone : base['data-drop-target'],
+            onDragOver: (event) => {
+              if (!workspaceDrag) { base.onDragOver(event); return; }
+              if (!canReorder || workspaceDrag === group.workspaceId) {
+                event.dataTransfer.dropEffect = 'none';
+                setWorkspaceDrop((current) => current?.id === group.workspaceId ? null : current);
+                return;
+              }
+              event.preventDefault(); event.stopPropagation();
+              event.dataTransfer.dropEffect = 'move';
+              const zone = workspaceZone(event);
+              setWorkspaceDrop((current) => current?.id === group.workspaceId && current.zone === zone ? current : { id: group.workspaceId, zone });
+            },
+            onDragLeave: (event) => {
+              if (!event.currentTarget.contains?.(event.relatedTarget)) setWorkspaceDrop((current) => current?.id === group.workspaceId ? null : current);
+              if (!workspaceDrag) base.onDragLeave(event);
+            },
+            onDrop: (event) => {
+              if (!workspaceDrag) { base.onDrop(event); return; }
+              const dragged = workspaceDrag, zone = workspaceZone(event);
+              workspaceDrag = null; setWorkspaceDrop(null);
+              if (!canReorder) return;
+              event.preventDefault(); event.stopPropagation();
+              if (dragged === group.workspaceId) return;
+              const order = workspaces.items.map((item) => item.workspaceId);
+              const sourceIndex = order.indexOf(dragged), targetIndex = order.indexOf(group.workspaceId);
+              if (sourceIndex === -1 || targetIndex === -1) return;
+              // "After" anchors on the next real workspace; after the last one the native call appends (no anchor).
+              const anchor = zone === 'before' ? group.workspaceId : order[targetIndex + 1];
+              if (anchor === dragged) return;
+              const anchorIndex = anchor === undefined ? order.length : order.indexOf(anchor);
+              if (anchorIndex === sourceIndex || anchorIndex === sourceIndex + 1) return;
+              moveWorkspace(dragged, anchor);
+            },
+          };
+        };
+        const workspaceDragProps = (workspaceId, reorderable) => ({
+          draggable: reorderable,
+          onDragStart: (event) => {
+            if (!reorderable) { event.preventDefault(); return; }
+            dragging = null; pinnedDrag = null; setDropTarget(null); setPinnedDrop(null);
+            workspaceDrag = workspaceId;
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('application/x-dsh-session-manager-workspace', workspaceId);
+          },
+          onDragEnd: () => { workspaceDrag = null; setWorkspaceDrop(null); },
+        });
         const tagById = new Map(tags.tags.map((tag) => [tag.id, tag]));
         const sessionTags = (id) => (tags.sessions[id] || []).map((tagId) => tagById.get(tagId)).filter(Boolean);
         function editTags(transform) {
@@ -1521,10 +1594,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             onDragStart: (event) => {
               if (pinnedRow) {
                 if (busy || pinnedPrefs.collapsed || q || only || searchOpen) { event.preventDefault(); return; }
+                workspaceDrag = null; setWorkspaceDrop(null);
                 pinnedDrag = row.id;
                 event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager-pinned', row.id);
                 return;
               }
+              workspaceDrag = null; setWorkspaceDrop(null);
               const keys = chosen.has(key) ? chosen : new Set([key]);
               dragging = visible.filter((item) => !item.archived && keys.has(keyOf(item))).map(({ kind, id, workspaceId }) => ({ kind, id, workspaceId }));
               setSelection({ selection: [...keys], anchor: key });
@@ -1675,28 +1750,35 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               (matches.size > 20 || remote.query === q && remote.hasMore) && h('p', { className: 'dsmgr-hint' }, t('refineSearch')))
               : only && !groupsWithRows.length ? h('p', { className: 'dsmgr-hint' }, t('noTagged'))
               : groupsWithRows.filter((group) => group.workspaceId || group.rows.length).map((group) => {
-              const open = workspaceOpen(group);
-              const workspaceTarget = group.workspaceId && group.path !== undefined
-                ? { kind: 'workspace', value: { workspaceId: group.workspaceId, path: group.path, displayTitle: workspaceTitle(group) } }
-                : undefined;
-              return h('div', { key: group.workspaceId }, h('div', { role: 'treeitem', 'aria-level': 1, 'aria-expanded': open,
-                tabIndex: 0, className: 'dsmgr-row dsmgr-workspace', title: group.path,
-                onClick: () => toggle(workspaceKey(group.workspaceId), !open),
-                ...(menu ? menu.getTriggerProps(workspaceTarget, undefined, 'dsmgr:' + workspaceKey(group.workspaceId)) : {}),
-                ...dropProps(workspaceKey(group.workspaceId), group.workspaceId) },
-              // Native project rows swap the folder for a rotating chevron on hover.
-              h('span', { className: 'dsmgr-folder-icon dsmgr-workspace-folder' }, icon(open ? 'FolderOpen' : 'FolderClose')),
-              h('span', { className: 'dsmgr-folder-icon dsmgr-chevron' }, icon('TriangleRightFill', { className: 'dsmgr-arrow' + (open ? ' dsmgr-arrow-open' : '') })),
-              h('span', { className: 'dsmgr-label' }, group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace')),
-              activitySummary(activity.workspaces.get(group.workspaceId), 'workspaceSummary'),
-              group.workspaceId && h('span', { className: 'dsmgr-actions' },
-                menu && renderFactorySlot
-                  ? (workspaceTarget && renderFactorySlot('contextMenu.button', { target: workspaceTarget, label: t('more'), size: 'row', opener: 'dsmgr:' + workspaceKey(group.workspaceId) }))
-                  : h(Actions, { label: t('more'), disabled: busy, items: [
-                    item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: group.workspaceId, parentId: null })),
-                    item('session', t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))),
-                  ] }), iconButton(t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))))),
-              open && group.rows.map(rowView), open && group.rows.length === 0 && h('p', { className: 'dsmgr-hint' }, t('empty')));
+              const renderGroup = (accessAllowed) => {
+                const open = workspaceOpen(group);
+                const workspaceTarget = group.workspaceId && group.path !== undefined
+                  ? { kind: 'workspace', value: { workspaceId: group.workspaceId, path: group.path, displayTitle: workspaceTitle(group) } }
+                  : undefined;
+                const canReorder = Boolean(group.workspaceId) && canReorderWorkspaces && !workspaceReorderLocked;
+                return h('div', { key: group.workspaceId }, h('div', { role: 'treeitem', 'aria-level': 1, 'aria-expanded': open,
+                  tabIndex: 0, className: 'dsmgr-row dsmgr-workspace', title: group.path,
+                  ...(group.workspaceId ? workspaceDragProps(group.workspaceId, canReorder && accessAllowed) : {}),
+                  onClick: () => toggle(workspaceKey(group.workspaceId), !open),
+                  ...(menu ? menu.getTriggerProps(workspaceTarget, undefined, 'dsmgr:' + workspaceKey(group.workspaceId)) : {}),
+                  ...(group.workspaceId ? workspaceRowDropProps(group, canReorder) : dropProps(workspaceKey(group.workspaceId), group.workspaceId)) },
+                // Native project rows swap the folder for a rotating chevron on hover.
+                h('span', { className: 'dsmgr-folder-icon dsmgr-workspace-folder' }, icon(open ? 'FolderOpen' : 'FolderClose')),
+                h('span', { className: 'dsmgr-folder-icon dsmgr-chevron' }, icon('TriangleRightFill', { className: 'dsmgr-arrow' + (open ? ' dsmgr-arrow-open' : '') })),
+                h('span', { className: 'dsmgr-label' }, group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace')),
+                activitySummary(activity.workspaces.get(group.workspaceId), 'workspaceSummary'),
+                group.workspaceId && h('span', { className: 'dsmgr-actions', draggable: false, onDragStart: (event) => event.preventDefault() },
+                  menu && renderFactorySlot
+                    ? (workspaceTarget && renderFactorySlot('contextMenu.button', { target: workspaceTarget, label: t('more'), size: 'row', opener: 'dsmgr:' + workspaceKey(group.workspaceId) }))
+                    : h(Actions, { label: t('more'), disabled: busy, items: [
+                      item('folder', t('folder'), 'FolderClose', () => setDialog({ type: 'create', workspaceId: group.workspaceId, parentId: null })),
+                      item('session', t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))),
+                    ] }), iconButton(t('session'), 'NewChatOutline', safe(() => newSession(group.workspaceId, null))))),
+                open && group.rows.map(rowView), open && group.rows.length === 0 && h('p', { className: 'dsmgr-hint' }, t('empty')));
+              };
+              return canReorderWorkspaces && workspaceAccess && group.workspaceId
+                ? h(WorkspaceAccess, { key: group.workspaceId, hook: workspaceAccess, workspaceId: group.workspaceId, render: renderGroup })
+                : renderGroup(false);
             })),
           toast && h(ui.Toast, { key: toast.id, text: toast.text, onDone: () => setToast((current) => current?.id === toast.id ? null : current) }),
           typeof adapter?.workspaceActionRequest?.getSnapshot === 'function'
