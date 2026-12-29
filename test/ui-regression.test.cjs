@@ -76,6 +76,9 @@ test('native shared context menus and row extension slots keep the old-shell fal
   }
   assert.match(source, /NativeWorkspaceAction/);
   assert.match(source, /workspaceActionRequest/);
+  assert.match(source, /ctx\.sessions\.searchStream\(\{ query: normalizedQuery, archived: searchArchived \}, controller\.signal\)/);
+  assert.match(source, /if \(typeof rename !== 'function'\) return null;/);
+  assert.match(source, /if \(request\.action !== 'delete'\) return null;/);
   // The plugin-owned menu path is still present when no shared context-menu service exists.
   assert.match(source, /h\(Actions, \{ label: t\('more'\)/);
 });

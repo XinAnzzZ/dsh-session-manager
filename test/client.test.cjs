@@ -122,7 +122,7 @@ function fixtureState() {
 }
 
 function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compatible = true, mode = null,
-  legacyArchive = true, uiArchive = true, contextMenus = false, workspaceActions = false, dragPreview = true } = {}) {
+  legacyArchive = true, uiArchive = true, contextMenus = false, workspaceActions = false, workspaceRename = true, dragPreview = true } = {}) {
   const previousWindow = global.window;
   const previousError = console.error, previousWarn = console.warn;
   const errors = [], warnings = [], calls = [], effects = [], windowListeners = new Map();
@@ -163,7 +163,7 @@ function setup(t, { state = fixtureState(), raw = JSON.stringify(state), compati
   const native = { options: { priority: 0 }, inject: () => ({ requestSessionRename: (...args) => calls.push(['rename', ...args]),
     requestSearch, hooks: { workspaceShortcuts: shortcuts.list },
     ...(workspaceActions ? {
-      renameWorkspace: async (id, title) => calls.push(['renameWorkspace', id, title]),
+      ...(workspaceRename ? { renameWorkspace: async (id, title) => calls.push(['renameWorkspace', id, title]) } : {}),
       deleteWorkspace: async id => { calls.push(['deleteWorkspace', id]);
         workspaces.value.items = workspaces.value.items.filter(row => row.workspaceId !== id);
         for (const listener of workspaces.listeners) listener(); },
@@ -879,6 +879,141 @@ test('search failures stay in logs, local matches survive, stale replies ignored
   assert.equal(app.storage.writes, 0);
 });
 
+test('DSH 0.4 searchStream renders partial batches, filters archived host-side, and clears loading on done', async t => {
+  const app = setup(t);
+  app.sessions.search = () => { throw new Error('The removed unary search must not run when searchStream exists'); };
+  const requests = [];
+  let signal, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  app.sessions.searchStream = async function* (given, givenSignal) {
+    requests.push(given); signal = givenSignal;
+    yield { type: 'matches', items: [{ sessionId: 's2', snippet: '<unsafe> body match' }] };
+    if (requests.length === 1) await gate;
+    if (given.archived === 'include') {
+      yield { type: 'matches', items: [{ sessionId: 'archived', snippet: 'ARCHIVED BODY' }] };
+    }
+    yield { type: 'done', hasMore: true, available: true, complete: true };
+  };
+  await app.click(button(app.render(), 'Search sessions'));
+  nodes(app.render(), node => node.type === 'input')[0].props.onChange({ target: { value: 'First' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  let tree = app.render();
+  assert.deepEqual(requests[0], { query: 'First', archived: 'exclude' });
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, false);
+  assert.ok(row(tree, 'session:s2'));
+  assert.match(text(tree), /<unsafe> body match/);
+  assert.match(text(tree), /Loading…/);
+  assert.doesNotMatch(text(tree), /Refine your search/);
+  assert.equal(nodes(tree, node => node.props['data-dsm-key'] === 'session:archived').length, 0);
+  release();
+  await flush();
+  tree = app.render();
+  assert.ok(row(tree, 'session:s1'));
+  assert.doesNotMatch(text(tree), /Loading…/);
+  assert.match(text(tree), /Refine your search/);
+  assert.doesNotMatch(text(tree), /ARCHIVED BODY/);
+  // Toggling archived re-queries searchStream with archived: 'include' so archived hits never crowd out the 20-hit page when hidden.
+  await app.click(button(tree, 'Archived'));
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.deepEqual(requests[1], { query: 'First', archived: 'include' });
+  assert.ok(row(tree, 'session:archived'));
+  assert.match(text(tree), /ARCHIVED BODY/);
+  await app.click(button(tree, 'Hide archived'));
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.deepEqual(requests[2], { query: 'First', archived: 'exclude' });
+  assert.equal(nodes(tree, node => node.props['data-dsm-key'] === 'session:archived').length, 0);
+  assert.equal(app.storage.writes, 0);
+});
+
+test('DSH 0.4 searchStream aborts on supersede and Escape, ignores late batches, and keeps local matches on mid-stream failure', async t => {
+  const app = setup(t);
+  const signals = [], release = [];
+  app.sessions.searchStream = async function* (request, signal) {
+    signals.push(signal);
+    const index = signals.length - 1;
+    if (index === 0) yield { type: 'matches', items: [{ sessionId: 's2', snippet: 'OLD STREAM' }] };
+    await new Promise(resolve => release[index] = resolve);
+    yield { type: 'matches', items: [{ sessionId: 'orphan', snippet: 'STALE STREAM' }] };
+    yield { type: 'done', hasMore: false, available: true, complete: true };
+  };
+  await app.click(button(app.render(), 'Search sessions'));
+  let tree = app.render();
+  nodes(tree, node => node.type === 'input')[0].props.onChange({ target: { value: 'First' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.match(text(tree), /OLD STREAM/);
+  nodes(tree, node => node.type === 'input')[0].props.onChange({ target: { value: 'Second' } });
+  tree = app.render();
+  assert.equal(signals[0].aborted, true);
+  release[0]();
+  await flush();
+  tree = app.render();
+  assert.doesNotMatch(text(tree), /STALE STREAM|OLD STREAM/);
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  assert.match(text(tree), /Loading…/);
+  nodes(tree, node => node.type === 'input')[0].props.onKeyDown(event({ key: 'Escape' }));
+  tree = app.render();
+  assert.equal(signals[1].aborted, true);
+  assert.ok(row(tree, 'folder:a'));
+  release[1]();
+  await flush();
+  tree = app.render();
+  assert.doesNotMatch(text(tree), /STALE STREAM/);
+
+  // A stream can fail after already delivering hits; local and partial matches remain visible and the error is logged.
+  app.sessions.searchStream = async function* () {
+    yield { type: 'matches', items: [{ sessionId: 'orphan', snippet: 'PARTIAL HIT' }] };
+    throw new Error('Search unavailable');
+  };
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  nodes(tree, node => node.type === 'input')[0].props.onChange({ target: { value: 'Second' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.ok(row(tree, 'session:s2'));
+  assert.ok(row(tree, 'session:orphan'));
+  assert.match(text(tree), /PARTIAL HIT/);
+  assert.doesNotMatch(text(tree), /Loading…|Search unavailable/);
+  assert.equal(nodes(tree, node => node.props.role === 'alert').length, 0);
+  assert.ok(app.errors.some(args => args.some(value => value?.message === 'Search unavailable')));
+  assert.equal(app.storage.writes, 0);
+});
+
+test('DSH 0.4 searchStream treats unavailable full-text index as an empty result, not an error', async t => {
+  const app = setup(t);
+  app.sessions.search = () => { throw new Error('The removed unary search must not run when searchStream exists'); };
+  app.sessions.searchStream = async function* () {
+    yield { type: 'done', hasMore: false, available: false, complete: false };
+  };
+  await app.click(button(app.render(), 'Search sessions'));
+  nodes(app.render(), node => node.type === 'input')[0].props.onChange({ target: { value: 'no-local-match' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  const tree = app.render();
+  assert.match(text(tree), /No matching sessions/);
+  assert.doesNotMatch(text(tree), /Loading…/);
+  assert.equal(nodes(tree, node => node.props.role === 'alert').length, 0);
+  assert.equal(app.errors.length, 0);
+});
+
 test('folder rename uses native modal close handling, selects draft and keeps input undo local', async t => {
   const app = setup(t);
   let tree = app.render();
@@ -1292,6 +1427,34 @@ test('native workspace actions: the tree hosts the rename and delete dialogs req
   assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, 1);
   tree = app.render();
   assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, 2);
+});
+
+test('DSH 0.4 native workspace delete confirmation works without the removed rename callback', async t => {
+  const app = setup(t, { workspaceActions: true, workspaceRename: false });
+  assert.equal('renameWorkspace' in app.native.inject(), false);
+  const tree = app.render();
+  assert.ok(nodes(tree, node => node.props.className?.includes?.('dsmgr-workspace') && text(node).includes('Work')).length);
+  assert.ok(app.entries.get(WORKSPACES).some(entry => entry.options.priority === -10));
+  app.setWorkspaceAction({ action: 'delete', workspaceId: 'w', displayTitle: 'Work' });
+  let modal = nodes(app.render(), node => node.type === 'native-modal')[0];
+  assert.equal(modal.props.title, 'Delete workspace');
+  assert.match(text(modal), /Work/);
+  await app.click(nodes(modal, node => node.type === 'button' && text(node) === 'Cancel')[0]);
+  assert.equal(app.calls.some(call => call[0] === 'deleteWorkspace'), false);
+  assert.ok(app.calls.some(call => call[0] === 'settleWorkspaceAction'));
+  app.setWorkspaceAction({ action: 'delete', workspaceId: 'w', displayTitle: 'Work' });
+  modal = nodes(app.render(), node => node.type === 'native-modal')[0];
+  await app.click(nodes(modal, node => node.type === 'button' && text(node) === 'Delete workspace')[0]);
+  assert.deepEqual(app.calls.find(call => call[0] === 'deleteWorkspace'), ['deleteWorkspace', 'w']);
+  const settled = app.calls.filter(call => call[0] === 'settleWorkspaceAction').length;
+  app.render();
+  assert.equal(app.calls.filter(call => call[0] === 'settleWorkspaceAction').length, settled + 1);
+  // An old-style rename request without its callback or an unknown action must not crash or fall through to Delete.
+  app.setWorkspaceAction({ action: 'rename', workspaceId: 'w', displayTitle: 'Work', storedTitle: 'Work' });
+  assert.equal(nodes(app.render(), node => node.type === 'native-modal').length, 0);
+  app.setWorkspaceAction({ action: 'unknown', workspaceId: 'w', displayTitle: 'Work' });
+  assert.equal(nodes(app.render(), node => node.type === 'native-modal').length, 0);
+  assert.equal(app.errors.length, 0);
 });
 
 test('native session row slots render alongside rows with bound injected hooks, locale and fallback quick actions', async t => {

@@ -868,6 +868,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       });
     };
     if (request.action === 'rename') {
+      if (typeof rename !== 'function') return null;
       const name = draft.trim();
       const duplicate = name !== '' && workspaces.some((row) => row.workspaceId !== request.workspaceId && row.title === name);
       const blocked = busy || name === '' || name === request.storedTitle || duplicate;
@@ -881,6 +882,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         onKeyDown: (event) => { if (event.key === 'Enter' && !(event.nativeEvent?.isComposing || event.keyCode === 229)) { event.preventDefault(); submit(); } },
       }), (duplicate || error) && h('p', { className: 'dsmgr-name-error', role: 'alert' }, error || t('workspaceConflict', { name })));
     }
+    if (request.action !== 'delete') return null;
     return h(Dialog, { title: t('deleteWorkspace'), closeLabel: t('close'), onClose: close, footer: [
       h(ui.Button, { key: 'cancel', variant: 'outline', type: 'button', disabled: busy, onClick: close }, t('cancel')),
       h(ui.Button, { key: 'delete', variant: 'primary', type: 'button', className: 'dsmgr-delete-danger', disabled: busy,
@@ -1017,7 +1019,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         if (typeof face?.requestSessionRename !== 'function' || typeof archive !== 'function'
           || typeof ctx.sessions.create !== 'function' || typeof ctx.uiWorkspace.openSession !== 'function') return null;
         return { rename: face.requestSessionRename, archive,
-          renameWorkspace: face.renameWorkspace, deleteWorkspace: face.deleteWorkspace,
+          renameWorkspace: typeof face.renameWorkspace === 'function' ? face.renameWorkspace : undefined,
+          deleteWorkspace: face.deleteWorkspace,
           settleWorkspaceAction: face.settleWorkspaceAction,
           workspaceActionRequest: face?.hooks?.workspaceActionRequest };
       }
@@ -1149,22 +1152,43 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }, [menu]);
         React.useEffect(() => { if (searchRevision) { setSearchOpen(true); if (!wide) expandSidebar(); } }, [searchRevision]);
         React.useEffect(() => { if (searchOpen && wide) searchRef.current?.focus(); }, [searchOpen, searchRevision, wide]);
+        const searchArchived = typeof ctx.sessions.searchStream === 'function'
+          ? (showArchived ? 'include' : 'exclude') : undefined;
         React.useEffect(() => {
           if (!q) { setRemote({ query: '', items: [], hasMore: false }); return; }
           const controller = new AbortController();
           setRemote({ query: q, items: [], hasMore: false, loading: true });
           const timer = setTimeout(async () => {
             try {
-              const result = await ctx.sessions.search(normalizedQuery, controller.signal);
-              if (controller.signal.aborted) return;
-              if (!result.ok) throw new Error(result.error.message);
-              setRemote({ query: q, ...result.value });
+              if (typeof ctx.sessions.searchStream === 'function') {
+                // DSH 0.4 streams a ranked first page (20 hits) as matches batches followed by one done frame.
+                // Filter archived hits host-side so they do not crowd out active matches when showArchived is off.
+                const frames = ctx.sessions.searchStream({ query: normalizedQuery, archived: searchArchived }, controller.signal);
+                for await (const frame of frames) {
+                  if (controller.signal.aborted) return;
+                  if (frame.type === 'matches') {
+                    setRemote((previous) => previous.query !== q ? previous : { ...previous,
+                      items: [...previous.items, ...frame.items] });
+                  } else if (frame.type === 'done') {
+                    setRemote((previous) => previous.query !== q ? previous : { ...previous, hasMore: frame.hasMore === true, loading: false });
+                  }
+                }
+                if (!controller.signal.aborted) setRemote((previous) => previous.query !== q ? previous : { ...previous, loading: false });
+              } else {
+                const result = await ctx.sessions.search(normalizedQuery, controller.signal);
+                if (controller.signal.aborted) return;
+                if (!result.ok) throw new Error(result.error.message);
+                setRemote({ query: q, ...result.value });
+              }
             } catch (error) {
-              if (!controller.signal.aborted) { report(error); setRemote({ query: q, items: [], hasMore: false }); }
+              if (!controller.signal.aborted) {
+                report(error);
+                setRemote((previous) => previous.query === q ? { ...previous, loading: false } : previous);
+              }
             }
           }, 250);
           return () => { clearTimeout(timer); controller.abort(); };
-        }, [normalizedQuery]);
+        }, [normalizedQuery, searchArchived]);
         const accounted = new Set(workspaces.items.flatMap((item) => item.sessionIds));
         const groups = [...workspaces.items, { workspaceId: '', title: t('ungrouped'), sessionIds: sessions.ids.filter((id) => !accounted.has(id)) }];
         const archived = new Set(workspaces.archivedSessionIds), pinned = new Set(workspaces.pinnedSessionIds);
@@ -1800,7 +1824,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           toast && h(ui.Toast, { key: toast.id, text: toast.text, onDone: () => setToast((current) => current?.id === toast.id ? null : current) }),
           typeof adapter?.workspaceActionRequest?.getSnapshot === 'function'
             && typeof adapter?.workspaceActionRequest?.subscribe === 'function'
-            && typeof adapter?.renameWorkspace === 'function' && typeof adapter?.deleteWorkspace === 'function'
+            && typeof adapter?.deleteWorkspace === 'function'
             && typeof adapter?.settleWorkspaceAction === 'function' &&
             h(NativeWorkspaceAction, { source: adapter.workspaceActionRequest, workspaces: workspaces.items,
               rename: adapter.renameWorkspace, remove: adapter.deleteWorkspace, settle: adapter.settleWorkspaceAction, t }),
