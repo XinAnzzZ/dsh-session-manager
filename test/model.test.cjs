@@ -6,6 +6,7 @@ const {
   initialState, validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems,
   initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
+  initialScope, validateScope, resolveScope, visibleGroups,
 } = require('../model.cjs');
 
 const folderItem = id => ({ kind: 'folder', id, workspaceId: 'w' });
@@ -29,6 +30,14 @@ function freeze(value) {
     Object.freeze(value);
   }
   return value;
+}
+
+function scopeGroups() {
+  return freeze([
+    { workspaceId: 'w10', title: 'Ten', sessionIds: ['t1'] },
+    { workspaceId: '', title: 'Ungrouped', sessionIds: ['u1'] },
+    { workspaceId: 'w1', title: 'One', sessionIds: ['o1', 'o2'] },
+  ]);
 }
 
 test('initial state is fresh, valid, and has the exact persistence shape', () => {
@@ -380,4 +389,98 @@ test('prunePinnedOrder removes unpinned and archived records, keeps unknown ids,
   const clean = { version: 1, collapsed: true, order: ['a', 'gone'] };
   assert.equal(prunePinnedOrder(clean, ['a'], [], ['a']), clean);
   assert.equal(prunePinnedOrder(clean, [], [], []), clean);
+});
+
+test('workspace scope accepts all and selected Workspace states', () => {
+  const all = freeze(initialScope());
+  assert.deepEqual(all, { version: 1, mode: 'all', workspaceId: null });
+  assert.notEqual(initialScope(), all);
+  assert.deepEqual(validateScope(all), { version: 1, mode: 'all', workspaceId: null });
+  const selected = freeze({ version: 1, mode: 'workspace', workspaceId: 'w1' });
+  assert.deepEqual(validateScope(selected), { version: 1, mode: 'workspace', workspaceId: 'w1' });
+  const parsed = { version: 1, mode: 'workspace', workspaceId: 'w1' };
+  assert.deepEqual(validateScope(parsed), parsed);
+  assert.deepEqual(all, { version: 1, mode: 'all', workspaceId: null });
+  assert.deepEqual(selected, { version: 1, mode: 'workspace', workspaceId: 'w1' });
+});
+
+test('workspace scope rejects malformed version, mode, keys, and Workspace id', () => {
+  const all = initialScope();
+  const selected = { version: 1, mode: 'workspace', workspaceId: 'w1' };
+  const invalid = [
+    null, [], 'all', 1, {}, new Date(),
+    { ...all, version: 2 },
+    { ...all, version: '1' },
+    { ...all, mode: 'selected' },
+    { ...all, mode: 'ALL' },
+    { ...all, mode: undefined },
+    { ...all, workspaceId: 'w1' },
+    { ...all, extra: true },
+    { ...selected, version: 0 },
+    { ...selected, mode: 'all' },
+    { ...selected, workspaceId: null },
+    { ...selected, workspaceId: '' },
+    { ...selected, workspaceId: '   ' },
+    { ...selected, workspaceId: 1 },
+    { ...selected, workspaceId: undefined },
+    { ...selected, extra: undefined },
+    { version: 1, mode: 'all' },
+    { version: 1, mode: 'workspace' },
+    { version: 1, workspaceId: null },
+  ];
+  for (const value of invalid) {
+    const before = value !== null && typeof value === 'object' ? JSON.stringify(value) : value;
+    assert.throws(() => validateScope(value),
+      error => error.constructor === Error && error.message === 'Invalid workspace scope');
+    if (value !== null && typeof value === 'object') assert.equal(JSON.stringify(value), before);
+  }
+});
+
+test('visible groups retain all workspaces and ungrouped sessions in all mode', () => {
+  const groups = scopeGroups();
+  const scope = freeze(initialScope());
+  const snapshot = JSON.stringify({ groups, scope });
+  const result = visibleGroups(groups, scope);
+  assert.deepEqual(result.map(group => group.workspaceId), ['w10', '', 'w1']);
+  assert.deepEqual(result.map(group => group.title), ['Ten', 'Ungrouped', 'One']);
+  assert.deepEqual(result.map(group => group.sessionIds), [['t1'], ['u1'], ['o1', 'o2']]);
+  assert.deepEqual(result, groups);
+  assert.equal(JSON.stringify({ groups, scope }), snapshot);
+});
+
+test('visible groups keep only the selected Workspace in workspace mode', () => {
+  const groups = scopeGroups();
+  const scope = freeze({ version: 1, mode: 'workspace', workspaceId: 'w1' });
+  const snapshot = JSON.stringify({ groups, scope });
+  const result = visibleGroups(groups, scope);
+  assert.deepEqual(result.map(group => group.workspaceId), ['w1']);
+  assert.deepEqual(result.map(group => group.title), ['One']);
+  assert.deepEqual(result[0].sessionIds, ['o1', 'o2']);
+  assert.equal(JSON.stringify({ groups, scope }), snapshot);
+  const onlyTen = visibleGroups(groups, { version: 1, mode: 'workspace', workspaceId: 'w10' });
+  assert.deepEqual(onlyTen.map(group => group.workspaceId), ['w10']);
+  assert.deepEqual(visibleGroups(groups, { version: 1, mode: 'workspace', workspaceId: 'missing' }), []);
+  assert.throws(() => visibleGroups(groups, { version: 1, mode: 'all', workspaceId: 'w1' }),
+    /^Error: Invalid workspace scope$/);
+});
+
+test('missing selected Workspace resolves to all without mutating saved scope', () => {
+  const saved = freeze({ version: 1, mode: 'workspace', workspaceId: 'gone' });
+  const snapshot = JSON.stringify(saved);
+  const stale = resolveScope(saved, ['w1', 'w10']);
+  assert.deepEqual(stale, { scope: { version: 1, mode: 'all', workspaceId: null }, missingWorkspace: true });
+  assert.notEqual(stale.scope, saved);
+  assert.equal(validateScope(stale.scope), stale.scope);
+  assert.equal(JSON.stringify(saved), snapshot);
+  assert.deepEqual(saved, JSON.parse(snapshot));
+  const selected = freeze({ version: 1, mode: 'workspace', workspaceId: 'w1' });
+  const selectedSnapshot = JSON.stringify(selected);
+  const found = resolveScope(selected, ['w1', 'w10']);
+  assert.deepEqual(found, { scope: selected, missingWorkspace: false });
+  assert.equal(JSON.stringify(selected), selectedSnapshot);
+  assert.deepEqual(resolveScope(selected, new Set(['w1'])), { scope: selected, missingWorkspace: false });
+  const all = freeze(initialScope());
+  assert.deepEqual(resolveScope(all, []), { scope: all, missingWorkspace: false });
+  assert.throws(() => resolveScope({ version: 1, mode: 'workspace', workspaceId: '' }, ['w1']),
+    /^Error: Invalid workspace scope$/);
 });

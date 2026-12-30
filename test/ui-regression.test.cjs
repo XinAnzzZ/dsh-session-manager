@@ -145,3 +145,30 @@ test('dragging uses the native row preview when the shell exports it, and the ar
   assert.match(source, /\.dsmgr-row\[data-drop-target=before\]::before,\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-6px\}\.dsmgr-row\[data-drop-target=after\]::after,\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-6px\}/);
   assert.match(source, /\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-8px\}\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-8px\}/);
 });
+
+test('scope selector and current-session notice stay compact, themed, and in the dsmgr namespace', () => {
+  assert.match(source, /h\(ScopeSelector, \{ scope: effectiveScope, workspaces: workspaces\.items/);
+  assert.match(source, /'aria-label': t\('scopeLabel'\) \+ ': ' \+ \(selected \? titleOf\(selected\) : t\('scopeAll'\)\), 'aria-haspopup': 'menu', 'aria-expanded': open/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-scope-prefix' \}, t\('scopePrefix'\)\)/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-scope-name' \}, selected \? titleOf\(selected\) : t\('scopeAll'\)\)/);
+  assert.match(source, /className: 'dsmgr-scope-notice', role: 'status'/);
+  assert.match(source, /className: 'dsmgr-scope-switch'/);
+  assert.match(source, /\.dsmgr-scope\{[^}]*min-width:0/);
+  assert.match(source, /\.dsmgr-scope-name\{[^}]*text-overflow:ellipsis;white-space:nowrap/);
+  assert.match(source, /\.dsmgr-scope-notice\{[^}]*var\(--dsw-alias-label-secondary\)/);
+  assert.match(source, /\.dsmgr-scope-switch\{[^}]*var\(--dsw-alias-state-business-primary\)/);
+});
+
+test('narrow header hides only static labels and keeps the filter chip, clear action, scope name, and controls', () => {
+  assert.match(source, /\.dsmgr header\{container-type:inline-size\}/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-heading-label' \}, t\('workspace'\)\)/);
+  assert.match(source, /className: 'dsmgr-filter-chip'/);
+  assert.match(source, /iconButton\(t\('clearFilter'\), 'CloseOutline', \(\) => setTagFilter\(null\)\)/);
+  const narrow = source.match(/@container\(max-width:380px\)\{((?:[^{}]*\{[^{}]*\})*)\}/);
+  assert.ok(narrow, 'Expected a 380px header container rule');
+  const rules = narrow[1];
+  assert.match(rules, /\.dsmgr-heading-label,\.dsmgr-scope-prefix\{display:none\}/);
+  assert.match(rules, /\.dsmgr-heading\{flex:0 1 auto\}/);
+  assert.match(rules, /\.dsmgr-scope\{[^}]*max-width:140px/);
+  assert.doesNotMatch(rules, /\.dsmgr-filter-chip|\.dsmgr-heading(?!-label)[^{]*\{[^}]*display:none|\.dsmgr-icon-button|\.dsmgr-search|\.dsmgr-actions/);
+});

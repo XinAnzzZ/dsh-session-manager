@@ -23,6 +23,32 @@ function initialPinned() {
   return { version: 1, collapsed: false, order: [] };
 }
 
+// Scope preferences control sidebar visibility only; invalid data is rejected, never normalized.
+function initialScope() {
+  return { version: 1, mode: 'all', workspaceId: null };
+}
+
+function validateScope(value) {
+  if (!record(value) || Object.keys(value).sort().join(',') !== 'mode,version,workspaceId' ||
+      value.version !== 1 || !['all', 'workspace'].includes(value.mode) ||
+      (value.mode === 'all' ? value.workspaceId !== null : !text(value.workspaceId))) {
+    throw new Error('Invalid workspace scope');
+  }
+  return value;
+}
+
+// A selected Workspace missing from the current snapshot falls back to all; the saved value is never rewritten here.
+function resolveScope(value, workspaceIds) {
+  const scope = validateScope(value);
+  const missingWorkspace = scope.mode === 'workspace' && !new Set(workspaceIds).has(scope.workspaceId);
+  return missingWorkspace ? { scope: initialScope(), missingWorkspace } : { scope, missingWorkspace };
+}
+
+function visibleGroups(groups, scope) {
+  const current = validateScope(scope);
+  return current.mode === 'all' ? [...groups] : groups.filter(group => group.workspaceId === current.workspaceId);
+}
+
 function validatePinned(value) {
   if (!record(value) || Object.keys(value).sort().join(',') !== 'collapsed,order,version' || value.version !== 1 ||
       typeof value.collapsed !== 'boolean' || !Array.isArray(value.order) ||
@@ -398,6 +424,7 @@ function clearOnceTags(state, sessionId) {
 
 module.exports = {
   initialState, initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
+  initialScope, validateScope, resolveScope, visibleGroups,
   validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems, sessionActivity, treeActivity, folderChain,
   validateTags, saveTag, deleteTag, setSessionTag, clearOnceTags,
