@@ -28,6 +28,32 @@ function initialPinned() {
   return { version: 1, collapsed: false, order: [] };
 }
 
+// Scope preferences control sidebar visibility only; invalid data is rejected, never normalized.
+function initialScope() {
+  return { version: 1, mode: 'all', workspaceId: null };
+}
+
+function validateScope(value) {
+  if (!record(value) || Object.keys(value).sort().join(',') !== 'mode,version,workspaceId' ||
+      value.version !== 1 || !['all', 'workspace'].includes(value.mode) ||
+      (value.mode === 'all' ? value.workspaceId !== null : !text(value.workspaceId))) {
+    throw new Error('Invalid workspace scope');
+  }
+  return value;
+}
+
+// A selected Workspace missing from the current snapshot falls back to all; the saved value is never rewritten here.
+function resolveScope(value, workspaceIds) {
+  const scope = validateScope(value);
+  const missingWorkspace = scope.mode === 'workspace' && !new Set(workspaceIds).has(scope.workspaceId);
+  return missingWorkspace ? { scope: initialScope(), missingWorkspace } : { scope, missingWorkspace };
+}
+
+function visibleGroups(groups, scope) {
+  const current = validateScope(scope);
+  return current.mode === 'all' ? [...groups] : groups.filter(group => group.workspaceId === current.workspaceId);
+}
+
 function validatePinned(value) {
   if (!record(value) || Object.keys(value).sort().join(',') !== 'collapsed,order,version' || value.version !== 1 ||
       typeof value.collapsed !== 'boolean' || !Array.isArray(value.order) ||
@@ -403,6 +429,7 @@ function clearOnceTags(state, sessionId) {
 
 module.exports = {
   initialState, initialPinned, validatePinned, pinnedOrder, reorderPinned, prunePinnedOrder,
+  initialScope, validateScope, resolveScope, visibleGroups,
   validateState, createFolder, renameFolder, setExpanded, moveItems, placeItems,
   deleteFolder, folderSessionIds, rowsForWorkspace, pageRows, selectItems, sessionActivity, treeActivity, folderChain,
   validateTags, saveTag, deleteTag, setSessionTag, clearOnceTags,
@@ -585,6 +612,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   const COLOR_KEY = 'dsh.session-manager.folder-colors';
   const TAG_KEY = 'dsh.session-manager.tags';
   const PINNED_KEY = 'dsh.session-manager.pinned';
+  const SCOPE_KEY = 'dsh.session-manager.scope.v1';
   const NEW_TAG = '\0new-tag';
   // Host route registered by index.js; relative so it resolves against the page's base URL.
   const ROUTE = 'dsh-session-manager/storage';
@@ -641,6 +669,11 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       pinnedTitle: '置顶', pinnedCollapse: '折叠置顶区', pinnedExpand: '展开置顶区',
       locateInTree: '在树中定位', locateMissingTree: '在树中找不到该会话',
       pinnedStorageError: '置顶区偏好无法读取，已按原生顺序显示并暂停写入，以免覆盖已保存数据。',
+      scopeLabel: '显示范围', scopeAll: '全部工作区', scopePrefix: '工作区：',
+      scopeStorageError: '显示范围数据无法读取，已回退到全部工作区并暂停写入，以免覆盖已保存数据。',
+      scopeMissing: '所选工作区已不存在，已回退到全部工作区。',
+      scopeCurrentMissing: '当前会话不在显示范围内', scopeSwitchCurrent: '切换到当前会话',
+      scopeNativeBlocked: '指定工作区范围下不能关闭树状列表；请先选择“全部工作区”。',
     },
     en: {
       summary: 'Includes subfolders', workspaceSummary: 'Includes all folders in this workspace', totalSummary: 'All workspaces, including ungrouped', total: 'Unarchived sessions', idle: 'Idle',
@@ -674,9 +707,20 @@ module.exports = function createPlugin(React, model, persistence, ui) {
       pinnedTitle: 'Pinned', pinnedCollapse: 'Collapse pinned section', pinnedExpand: 'Expand pinned section',
       locateInTree: 'Locate in tree', locateMissingTree: 'Session not found in the tree',
       pinnedStorageError: 'Pinned section preferences could not be read. Native order is shown and writes are paused so saved data is not overwritten.',
+      scopeLabel: 'Workspace scope', scopeAll: 'All workspaces', scopePrefix: 'Workspace: ',
+      scopeStorageError: 'Workspace display scope could not be read. Showing all workspaces and pausing writes so saved data is not overwritten.',
+      scopeMissing: 'The selected workspace is no longer available. Showing all workspaces.',
+      scopeCurrentMissing: 'The current session is outside the displayed scope', scopeSwitchCurrent: 'Switch to current session',
+      scopeNativeBlocked: 'Turn off tree view only after selecting All workspaces; a single-workspace scope cannot reveal every workspace.',
     },
   };
   const workspaceKey = (id) => 'workspace:' + JSON.stringify(id);
+  const WORKSPACE_SCOPE_PREFIX = 'workspace:';
+  const scopeItemId = (workspaceId) => WORKSPACE_SCOPE_PREFIX + workspaceId;
+  function workspaceIdFromScopeItem(id) {
+    return id.startsWith(WORKSPACE_SCOPE_PREFIX) ? id.slice(WORKSPACE_SCOPE_PREFIX.length) : id;
+  }
+  const workspaceTitleOf = (item, fallback) => item.title || item.path?.split(/[\\/]/).filter(Boolean).at(-1) || fallback;
   function useSource(source) {
     return React.useSyncExternalStore(source.subscribe, source.getSnapshot);
   }
@@ -915,6 +959,31 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         'aria-haspopup': 'menu', 'aria-expanded': open, 'data-active': active ? true : undefined,
         onClick: (event) => { event.stopPropagation(); setOpen(!open); } }, icon('SlidersTwoOutline')) });
   }
+  // Header scope selector: only changes which Workspace groups are shown; it never opens or creates a session.
+  function ScopeSelector({ scope, workspaces, t, onPick }) {
+    const [open, setOpen] = React.useState(false);
+    const selectedId = scope.mode === 'all' ? 'all' : scopeItemId(scope.workspaceId);
+    const titleOf = (item) => workspaceTitleOf(item, t('workspace'));
+    const selected = workspaces.find((item) => scopeItemId(item.workspaceId) === selectedId);
+    const titles = workspaces.map(titleOf);
+    const duplicateTitles = new Set(titles.filter((title, index) => titles.indexOf(title) !== index));
+    const labelOf = (item) => {
+      const title = titleOf(item);
+      return duplicateTitles.has(title) && item.path ? title + ' (' + item.path + ')' : title;
+    };
+    const items = [{ id: 'all', label: t('scopeAll') }, ...workspaces.map((item) => ({
+      id: scopeItemId(item.workspaceId), label: labelOf(item),
+    }))];
+    const selectedLabel = selected ? labelOf(selected) : t('scopeAll');
+    return h(ui.Menu, { open, onClose: () => setOpen(false), portal: true, align: 'start', selectedId, selection: 'check', items,
+      onSelect: (id) => { setOpen(false); onPick(id); },
+      anchor: h('button', { type: 'button', className: 'dsmgr-scope', title: selectedLabel,
+        'aria-label': t('scopeLabel') + ': ' + selectedLabel, 'aria-haspopup': 'menu', 'aria-expanded': open,
+        onClick: (event) => { event.stopPropagation(); setOpen(!open); } },
+      h('span', { className: 'dsmgr-scope-prefix' }, t('scopePrefix')),
+      h('span', { className: 'dsmgr-scope-name' }, selectedLabel),
+      icon('TriangleRightFill', { className: 'dsmgr-scope-arrow' + (open ? ' dsmgr-scope-arrow-open' : '') })) });
+  }
   function TagDialog({ title, initial = {}, t, onSave, onClose }) {
     const [name, setName] = React.useState(initial.name || ''), [color, setColor] = React.useState(initial.color || '#6366f1');
     const [once, setOnce] = React.useState(initial.once === true), [error, setError] = React.useState('');
@@ -1005,6 +1074,52 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         storage.setItem(PINNED_KEY, JSON.stringify(next));
         publishPinned(next, false);
       }
+      // Scope is a separate versioned Host preference. Corrupt data pauses writes and stays untouched;
+      // a valid selection whose Workspace disappeared falls back in memory without rewriting saved scope or folders.
+      let scopeState = { scope: model.initialScope(), failed: false };
+      const scopeListeners = new Set();
+      const scopeSource = { subscribe: (listener) => { scopeListeners.add(listener); return () => scopeListeners.delete(listener); },
+        getSnapshot: () => scopeState };
+      let scopeRevision = 0;
+      const publishScope = (scope, failed) => { scopeRevision++; scopeState = { scope, failed }; for (const listener of scopeListeners) listener(); };
+      let scopeMissingNotice = false;
+      const scopeWorkspaces = () => ctx.workspaces.list.getSnapshot().items.map((item) => item.workspaceId);
+      function readScope() {
+        try {
+          const raw = storage.getItem(SCOPE_KEY);
+          const resolved = normalizeSavedScope(raw);
+          publishScope(resolved.scope, false);
+        } catch (error) { report(error); publishScope(model.initialScope(), true); }
+      }
+      function normalizeSavedScope(raw) {
+        const saved = raw === null ? model.initialScope() : model.validateScope(JSON.parse(raw));
+        if (ctx.workspaces.list.getSnapshot().phase !== 'ready') return { scope: saved, missingWorkspace: false };
+        const resolved = model.resolveScope(saved, scopeWorkspaces());
+        if (resolved.missingWorkspace) {
+          scopeMissingNotice = true;
+        }
+        return resolved;
+      }
+      function writeScope(scope) {
+        const next = model.validateScope(scope);
+        const revision = scopeRevision;
+        storage.setItem(SCOPE_KEY, JSON.stringify(next));
+        if (scopeRevision === revision) publishScope(next, false);
+      }
+      function changeScope(scope) {
+        if (scopeState.failed) throw new Error(t('scopeStorageError'));
+        try { writeScope(scope); }
+        catch (error) {
+          try {
+            const raw = storage.getItem(SCOPE_KEY);
+            publishScope(normalizeSavedScope(raw).scope, false);
+          } catch (reason) {
+            report(reason);
+            publishScope(model.initialScope(), true);
+          }
+          throw error;
+        }
+      }
       // shortcut: native dialog callbacks are introspected in 0.2.1-rc.2; use a public action API when DSH exposes one.
       // Archive moved out of the session-menu slot in DSH 0.2.2: uiWorkspace owns it now, and the slot entry lives in
       // sidebar.workspaces.session.row.action. Older shells only publish the menu entry, so fall back to the slot lookup.
@@ -1078,15 +1193,34 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const colors = useSource(colorSource), [menuAt, setMenuAt] = React.useState(null);
         const tags = useSource(tagSource), [tagMenu, setTagMenu] = React.useState(null), [tagFilter, setTagFilter] = React.useState(null);
         const pinnedView = useSource(pinnedSource), pinnedPrefs = pinnedView.prefs;
+        const scope = useSource(scopeSource);
+        const pageWorkspaces = workspaces.items.map((item) => item.workspaceId);
+        const selectedWorkspaceValid = !scope.failed && scope.scope.mode === 'workspace' && workspaces.phase === 'ready' &&
+          pageWorkspaces.includes(scope.scope.workspaceId);
+        const effectiveScope = !scope.failed && scope.scope.mode === 'workspace' && workspaces.phase === 'ready' &&
+          !pageWorkspaces.includes(scope.scope.workspaceId) ? model.initialScope() : scope.scope;
+        const pinnedReorderEnabled = effectiveScope.mode === 'all';
         const [pinnedDrop, setPinnedDrop] = React.useState(null);
         const focusedPinned = React.useRef(null);
         const filterTag = tags.tags.find((tag) => tag.id === tagFilter) || null;
+        const renderedScope = scope.scope;
         // Each message remounts the native Toast so repeated text restarts its hold timer.
         const setMessage = (text) => setToast({ id: ++toastId.current, text });
+        React.useEffect(() => {
+          if (!scopeMissingNotice) return;
+          scopeMissingNotice = false;
+          setMessage(t('scopeMissing'));
+        }, [scope]);
+        React.useEffect(() => {
+          if (!scope.failed && renderedScope.mode === 'workspace' && workspaces.phase === 'ready' && !scopeWorkspaces().includes(renderedScope.workspaceId)) {
+            scopeMissingNotice = true;
+            publishScope(model.initialScope(), false);
+          }
+        }, [scope, workspaces.phase, pageWorkspaces.join('\0')]);
         const [busy, setBusy] = React.useState(false), [showArchived, setShowArchived] = React.useState(false);
         const [limits, setLimits] = React.useState({});
         const [searchOpen, setSearchOpen] = React.useState(false), [query, setQuery] = React.useState('');
-        const [remote, setRemote] = React.useState({ query: '', items: [], hasMore: false });
+        const [remote, setRemote] = React.useState({ query: '', scope: '', items: [], hasMore: false });
         const searchRevision = useSource(searchSource), searchRef = React.useRef(null);
         const rootRef = React.useRef(null), pickerAnchor = React.useRef(null);
         const [pickerOpen, setPickerOpen] = React.useState(false);
@@ -1152,14 +1286,45 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }, [menu]);
         React.useEffect(() => { if (searchRevision) { setSearchOpen(true); if (!wide) expandSidebar(); } }, [searchRevision]);
         React.useEffect(() => { if (searchOpen && wide) searchRef.current?.focus(); }, [searchOpen, searchRevision, wide]);
+        const accounted = new Set(workspaces.items.flatMap((item) => item.sessionIds));
+        const groups = [...workspaces.items, { workspaceId: '', title: t('ungrouped'), sessionIds: sessions.ids.filter((id) => !accounted.has(id)) }];
+        // One scoped projection feeds the tree, pinned rows, summaries, local and Host search, and location lookup.
+        const visibleGroups = model.visibleGroups(groups, effectiveScope);
+        const visibleIds = new Set(visibleGroups.flatMap((group) => group.sessionIds));
+        const visibleWorkspaceIds = new Set(visibleGroups.map((group) => group.workspaceId));
+        const visibleSelectionKeys = new Set([...visibleIds].map((id) => 'session:' + id));
+        for (const folder of state.folders) if (visibleWorkspaceIds.has(folder.workspaceId)) visibleSelectionKeys.add('folder:' + folder.id);
+        const visibleSelectionSignature = [...visibleSelectionKeys].sort().join('\0');
+        const scopeId = effectiveScope.mode === 'all' ? 'all' : 'workspace:' + effectiveScope.workspaceId;
+        const hiddenGroup = { workspaceId: '', title: t('ungrouped'), path: undefined, sessionIds: [] };
+        const groupOf = (id) => visibleGroups.find((group) => group.sessionIds.includes(id))
+          || (scope.failed || effectiveScope.mode === 'all' ? groups.find((group) => group.sessionIds.includes(id)) : null) || hiddenGroup;
+        React.useEffect(() => {
+          setSelection((previous) => {
+            const selection = previous.selection.filter((key) => visibleSelectionKeys.has(key));
+            if (selection.length === previous.selection.length) return previous;
+            return { selection, anchor: selection.includes(previous.anchor) ? previous.anchor : null };
+          });
+        }, [scopeId, visibleSelectionSignature]);
+        React.useEffect(() => {
+          if (effectiveScope.mode === 'all') return;
+          if (tagMenu && tagMenu.ids.some((id) => !visibleIds.has(id))) setTagMenu(null);
+          if (dialog?.type === 'tag' && dialog.ids.some((id) => !visibleIds.has(id))) setDialog(null);
+        }, [scopeId, visibleSelectionSignature, tagMenu, dialog]);
+        React.useEffect(() => {
+          if (pinnedReorderEnabled) return;
+          pinnedDrag = null; setPinnedDrop(null);
+        }, [pinnedReorderEnabled]);
         const searchArchived = typeof ctx.sessions.searchStream === 'function'
           ? (showArchived ? 'include' : 'exclude') : undefined;
         React.useEffect(() => {
-          if (!q) { setRemote({ query: '', items: [], hasMore: false }); return; }
+          if (!q) { setRemote({ query: '', scope: scopeId, items: [], hasMore: false }); return; }
           const controller = new AbortController();
-          setRemote({ query: q, items: [], hasMore: false, loading: true });
+          const key = q + '\0' + scopeId;
+          setRemote({ query: q, scope: scopeId, items: [], hasMore: false, loading: true });
           const timer = setTimeout(async () => {
             try {
+              if (controller.signal.aborted) return;
               if (typeof ctx.sessions.searchStream === 'function') {
                 // DSH 0.4 streams a ranked first page (20 hits) as matches batches followed by one done frame.
                 // Filter archived hits host-side so they do not crowd out active matches when showArchived is off.
@@ -1167,39 +1332,36 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 for await (const frame of frames) {
                   if (controller.signal.aborted) return;
                   if (frame.type === 'matches') {
-                    setRemote((previous) => previous.query !== q ? previous : { ...previous,
+                    setRemote((previous) => previous.query + '\0' + previous.scope !== key ? previous : { ...previous,
                       items: [...previous.items, ...frame.items] });
                   } else if (frame.type === 'done') {
-                    setRemote((previous) => previous.query !== q ? previous : { ...previous, hasMore: frame.hasMore === true, loading: false });
+                    setRemote((previous) => previous.query + '\0' + previous.scope !== key ? previous : { ...previous, hasMore: frame.hasMore === true, loading: false });
                   }
                 }
-                if (!controller.signal.aborted) setRemote((previous) => previous.query !== q ? previous : { ...previous, loading: false });
+                if (!controller.signal.aborted) setRemote((previous) => previous.query + '\0' + previous.scope !== key ? previous : { ...previous, loading: false });
               } else {
                 const result = await ctx.sessions.search(normalizedQuery, controller.signal);
                 if (controller.signal.aborted) return;
                 if (!result.ok) throw new Error(result.error.message);
-                setRemote({ query: q, ...result.value });
+                setRemote({ query: q, scope: scopeId, ...result.value });
               }
             } catch (error) {
               if (!controller.signal.aborted) {
                 report(error);
-                setRemote((previous) => previous.query === q ? { ...previous, loading: false } : previous);
+                setRemote((previous) => previous.query + '\0' + previous.scope === key ? { ...previous, loading: false } : previous);
               }
             }
           }, 250);
           return () => { clearTimeout(timer); controller.abort(); };
-        }, [normalizedQuery, searchArchived]);
-        const accounted = new Set(workspaces.items.flatMap((item) => item.sessionIds));
-        const groups = [...workspaces.items, { workspaceId: '', title: t('ungrouped'), sessionIds: sessions.ids.filter((id) => !accounted.has(id)) }];
+        }, [normalizedQuery, searchArchived, scopeId]);
         const archived = new Set(workspaces.archivedSessionIds), pinned = new Set(workspaces.pinnedSessionIds);
-        const groupOf = (id) => groups.find((group) => group.sessionIds.includes(id)) || groups.at(-1);
         const attention = (row) => {
           const status = statuses.get(row.id);
           return row.retainedBy?.mainView > 0 || (status?.running ?? row.running) || status?.pendingInteraction || status?.completionUnread;
         };
         // A tag filter shows only tagged sessions plus the folders on their paths, fully expanded and unpaged.
         const only = filterTag ? new Set(Object.keys(tags.sessions).filter((id) => tags.sessions[id].includes(filterTag.id))) : null;
-        const groupsWithRows = groups.map((group) => {
+        const groupsWithRows = visibleGroups.map((group) => {
           const rows = model.rowsForWorkspace(state, group.workspaceId, group.sessionIds.map((id) => sessions.byId[id]).filter(Boolean),
             { archivedIds: [...archived], pinnedIds: [...pinned], showArchived, only });
           return { ...group, rows: only ? rows : model.pageRows(rows, limits[group.workspaceId], attention) };
@@ -1213,26 +1375,29 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           else if (snippet) matches.get(session.id).snippet = snippet;
         };
         if (q) {
-          const local = groups.flatMap((group) => group.sessionIds.map((id) => ({ session: sessions.byId[id], group })))
+          const local = visibleGroups.flatMap((group) => group.sessionIds.map((id) => ({ session: sessions.byId[id], group })))
             .filter(({ session, group }) => session && [session.displayTitle, session.title, group.title, group.path]
               .some((value) => value?.toLowerCase().includes(q)))
             .sort((a, b) => new Date(b.session.updatedAt).getTime() - new Date(a.session.updatedAt).getTime());
           for (const { session, group } of local) include(session, group);
-          if (remote.query === q) for (const hit of remote.items) include(sessions.byId[hit.sessionId],
-            groups.find((group) => group.sessionIds.includes(hit.sessionId)) || groups.at(-1), hit.snippet);
+          if (remote.query === q && remote.scope === scopeId) for (const hit of remote.items) {
+            const group = visibleGroups.find((group) => group.sessionIds.includes(hit.sessionId));
+            if (group) include(sessions.byId[hit.sessionId], group, hit.snippet);
+          }
         }
         const visible = q ? [...matches.values()].slice(0, 20) : groupsWithRows.flatMap((group) => !workspaceOpen(group) ? [] : group.rows.filter((row) => row.kind !== 'overflow'));
         const keyOf = (row) => row.kind + ':' + row.id;
         // The pinned section is one flat list over every workspace (including ungrouped); archived, blank and
         // subagent sessions never appear. A tag filter narrows it to matching sessions, like the tree.
         const pinnedIds = model.pinnedOrder(workspaces.pinnedSessionIds, workspaces.archivedSessionIds, pinnedPrefs.order)
-          .filter((id) => { const session = sessions.byId[id]; return session && !session.blank && session.origin !== 'subagent'; });
+          .filter((id) => { const session = sessions.byId[id]; return session && !session.blank && session.origin !== 'subagent' &&
+            (effectiveScope.mode === 'all' || visibleIds.has(id)); });
         const pinnedVisibleIds = only ? pinnedIds.filter((id) => only.has(id)) : pinnedIds;
         const pinnedRows = pinnedVisibleIds.map((id) => ({ ...sessions.byId[id], kind: 'session', id, pinned: true,
           workspaceId: groupOf(id).workspaceId, parentId: null, depth: 0, archived: false }));
         const pinnedReady = sessions.phase === 'ready' && workspaces.phase === 'ready';
         const showPinned = pinnedReady && !searchOpen && !q && pinnedVisibleIds.length > 0;
-        const chosen = new Set(selection.selection);
+        const chosen = new Set(selection.selection.filter((key) => visibleSelectionKeys.has(key)));
         const safe = (action) => async () => {
           if (busy) return;
           setBusy(true);
@@ -1310,6 +1475,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         // Pinned order changes are UI preferences only: they never touch the folder store or its undo history.
         function movePinned(id, beforeId) {
+          if (!pinnedReorderEnabled || effectiveScope.mode !== 'all') return;
           try { changePinned((previous) => model.reorderPinned(previous, pinnedVisibleIds, id, beforeId)); }
           catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
         }
@@ -1320,6 +1486,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         // Row-level drag handlers for pinned rows: single row only, insertion line before/after the hovered row.
         const pinnedDropProps = (id) => {
+          if (!pinnedReorderEnabled) return {};
           const zoneAt = (event) => {
             const r = event.currentTarget.getBoundingClientRect();
             return event.clientY - r.top < r.height / 2 ? 'before' : 'after';
@@ -1422,6 +1589,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         function openTags(row, point) {
           const key = row.pinned ? 'pinned:' + row.id : keyOf(row);
           const ids = chosen.size > 1 && chosen.has(key) ? [...chosen].filter((item) => item.startsWith('session:')).map((item) => item.slice(8)) : [row.id];
+          if (effectiveScope.mode !== 'all' && ids.some((id) => !visibleIds.has(id))) return;
           const r = point ? null : rootRef.current?.querySelector('[data-dsm-key=' + JSON.stringify(key) + ']')?.getBoundingClientRect() ?? null;
           // A point anchor is client-viewport coordinates; open under the row when the menu came from the row's own button.
           const anchor = point ? { x: point.x, y: point.y } : r && { x: r.left, y: r.bottom };
@@ -1444,6 +1612,10 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         // Another shell changed the folders (conflict or refresh), or a write failed and the store reverts to the host copy.
         React.useEffect(() => storage.subscribe((key, failure) => {
           if (key === PINNED_KEY) { if (failure) setMessage(t('failed') + ': ' + failure.message); return; }
+          if (key === SCOPE_KEY) {
+            if (failure) setMessage(t('failed') + ': ' + failure.message);
+            return;
+          }
           if (key !== KEY) return;
           if (failure) report(failure);
           // Plain cross-window sync stays silent; only speak up when a failure reverted us or undo history was lost.
@@ -1462,8 +1634,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           onClick: (event) => { event.stopPropagation(); onClick(event); } }, typeof artwork === 'string' ? icon(artwork) : artwork);
         const item = (id, label, artwork, action, disabled = false, danger = false) => ({ id, label, icon: icon(artwork), action, disabled, danger });
         const undo = () => { store.undo(); setMessage(t('undone')); };
-        const activity = model.treeActivity(state, workspaces, sessions, statuses);
-        const workspaceTitle = (group) => group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace');
+        const activity = model.treeActivity(state, effectiveScope.mode === 'all' ? workspaces : { ...workspaces, items: visibleGroups },
+          { ...sessions, ids: sessions.ids.filter((id) => visibleIds.has(id)) }, statuses);
+        const workspaceTitle = (group) => workspaceTitleOf(group, t('workspace'));
         const [reveal, setReveal] = React.useState(null);
         React.useEffect(() => {
           if (!reveal) return;
@@ -1476,7 +1649,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }, [reveal]);
         // Jumping expands the workspace and every folder holding the session (persisted, like a manual expand), then scrolls to it.
         function revealSession(id, missingKey = 'locateMissing') {
-          const group = groupOf(id);
+          const group = visibleGroups.find((candidate) => candidate.sessionIds.includes(id));
+          if (!group) { setMessage(t(currentOutsideScope && id === currentId ? 'scopeCurrentMissing' : missingKey)); return; }
           const keys = [workspaceKey(group.workspaceId), ...model.folderChain(state, id, group.workspaceId).map((folder) => 'folder:' + folder.id)];
           try {
             change((previous) => keys.reduce((next, key) => next.expanded[key] === false ? model.setExpanded(next, key, true) : next, previous));
@@ -1546,6 +1720,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           current = sessions.byId[current.parentId];
         }
         const currentId = !panelActive && current?.origin !== 'subagent' ? current?.id : undefined;
+        const currentOutsideScope = selectedWorkspaceValid && currentId !== undefined && !visibleIds.has(currentId);
+        const currentWorkspaceId = currentId !== undefined && accounted.has(currentId) ? workspaces.items.find((item) => item.sessionIds.includes(currentId))?.workspaceId : '';
         // scope: dictionary key describing what the counts cover; folderId trims the location to paths below that folder.
         function activitySummary(counts, scope, { folderId = null, withWorkspace = false } = {}) {
           if (!counts || !(counts.pending || counts.running || counts.unread)) return null;
@@ -1600,7 +1776,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             'data-dsm-key': key, 'aria-level': pinnedRow ? 1 : row.depth + 2, 'aria-selected': pinnedRow ? undefined : chosen.has(key),
             'aria-current': !panelActive && !folder && row.retainedBy?.mainView > 0 ? 'page' : undefined,
             'aria-expanded': folder ? expanded : undefined,
-            draggable: pinnedRow ? !busy && !pinnedPrefs.collapsed && !q && !only && !searchOpen : !busy && !row.archived,
+            draggable: pinnedRow ? pinnedReorderEnabled && !busy && !pinnedPrefs.collapsed && !q && !only && !searchOpen : !busy && !row.archived,
             // Sessions outdent their 16px status slot so their title shares the column of sibling folder icons;
             // an empty slot would otherwise push idle titles under the previous subfolder's name.
             style: pinnedRow ? { paddingLeft: 8 } : { paddingLeft: 8 + 20 * (row.depth + (folder ? 1 : 0)) },
@@ -1630,7 +1806,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             onDoubleClick: (event) => { event.stopPropagation(); if (!event.ctrlKey && !event.shiftKey && !event.metaKey) rename(row); },
             onDragStart: (event) => {
               if (pinnedRow) {
-                if (busy || pinnedPrefs.collapsed || q || only || searchOpen) { event.preventDefault(); return; }
+                if (!pinnedReorderEnabled || busy || pinnedPrefs.collapsed || q || only || searchOpen) { event.preventDefault(); return; }
                 workspaceDrag = null; setWorkspaceDrop(null);
                 pinnedDrag = row.id;
                 event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-dsh-session-manager-pinned', row.id);
@@ -1738,17 +1914,22 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         return h('section', { className: 'dsmgr', ref: rootRef, onKeyDown: keyboard, 'aria-label': t('title'),
           onMouseDown: (event) => { if (!event.target?.closest?.('[data-pinned]')) focusedPinned.current = null; },
           style: Object.fromEntries(colors.flatMap((color, index) => color ? [['--dsmgr-tone-' + index, color]] : [])) },
-          h('style', null, styles), h('header', null, !searchOpen && h('span', { className: 'dsmgr-heading' }, filterTag
+          h('style', null, styles), h('header', { 'data-search-open': searchOpen || undefined }, !searchOpen && h('span', { className: 'dsmgr-heading' }, filterTag
               ? h('span', { className: 'dsmgr-filter-chip' }, tagDot(filterTag), h('span', { className: 'dsmgr-filter-name' }, filterTag.name),
                 iconButton(t('clearFilter'), 'CloseOutline', () => setTagFilter(null)))
-              : t('workspace')),
+              : h('span', { className: 'dsmgr-heading-label' }, t('workspace'))),
             iconButton(t('locateCurrent'), h(CrosshairIcon), () => {
+              if (currentOutsideScope) { setMessage(t('scopeCurrentMissing')); return; }
               setQuery(''); setSearchOpen(false); setTagFilter(null);
               if (archived.has(currentId)) setShowArchived(true);
               revealSession(currentId);
             }, !currentId),
-            !searchOpen && !filterTag && activitySummary(activity.total, 'totalSummary', { withWorkspace: true }),
+            !searchOpen && !filterTag && activitySummary(activity.total, effectiveScope.mode === 'all' ? 'totalSummary' : 'workspaceSummary', { withWorkspace: true }),
             !searchOpen && h(TagFilter, { tags, active: tagFilter, t, onPick: (id) => setTagFilter((current) => current === id ? null : id) }),
+            h(ScopeSelector, { scope: effectiveScope, workspaces: workspaces.items, t, onPick: (id) => {
+              try { changeScope(id === 'all' ? model.initialScope() : { version: 1, mode: 'workspace', workspaceId: workspaceIdFromScopeItem(id) }); }
+              catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+            } }),
             searchOpen ? h('div', { className: 'dsmgr-search' }, icon('SearchOutline'),
               h('input', { ref: searchRef, type: 'text', value: query, maxLength: 500, 'aria-label': t('search'), placeholder: t('search'),
                 onChange: (event) => { const value = event.target.value.replaceAll('\0', '');
@@ -1771,6 +1952,14 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 h('span', { className: 'dsmgr-skeleton-bars' }, h('span', { className: 'dsmgr-skeleton-bar' }),
                   h('span', { className: 'dsmgr-skeleton-bar dsmgr-skeleton-bar-wide' }))))),
             pinnedView.failed && pinnedReady && h('p', { role: 'alert', className: 'dsmgr-hint' }, t('pinnedStorageError')),
+            scope.failed && pinnedReady && h('p', { role: 'alert', className: 'dsmgr-hint' }, t('scopeStorageError')),
+            currentOutsideScope && h('div', { className: 'dsmgr-scope-notice', role: 'status' },
+              h('span', { className: 'dsmgr-scope-notice-text' }, t('scopeCurrentMissing')),
+              h('button', { type: 'button', className: 'dsmgr-scope-switch', onClick: () => {
+                try {
+                  changeScope(currentWorkspaceId ? { version: 1, mode: 'workspace', workspaceId: currentWorkspaceId } : model.initialScope());
+                } catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
+              } }, t('scopeSwitchCurrent'))),
             // The pinned section scrolls with the tree (no sticky positioning, no own scroll box) and shares the header.
             showPinned && h('div', { className: 'dsmgr-pinned', role: 'group', 'aria-label': t('pinnedTitle') },
               h('div', { className: 'dsmgr-pinned-head' },
@@ -1785,9 +1974,9 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             q ? h('div', { className: 'dsmgr-search-results' }, [...matches.values()].slice(0, 20).map((row) => h('div', { key: row.id },
               rowView(row), h('div', { className: 'dsmgr-search-meta' }, row.workspaceTitle,
                 row.snippet && h('span', null, row.snippet)))),
-              remote.query === q && remote.loading && h('p', { role: 'status', className: 'dsmgr-hint' }, t('loading')),
-              !matches.size && !(remote.query === q && remote.loading) && h('p', { className: 'dsmgr-hint' }, t('noMatches')),
-              (matches.size > 20 || remote.query === q && remote.hasMore) && h('p', { className: 'dsmgr-hint' }, t('refineSearch')))
+              remote.query === q && remote.scope === scopeId && remote.loading && h('p', { role: 'status', className: 'dsmgr-hint' }, t('loading')),
+              !matches.size && !(remote.query === q && remote.scope === scopeId && remote.loading) && h('p', { className: 'dsmgr-hint' }, t('noMatches')),
+              (matches.size > 20 || remote.query === q && remote.scope === scopeId && remote.hasMore) && h('p', { className: 'dsmgr-hint' }, t('refineSearch')))
               : only && !groupsWithRows.length ? h('p', { className: 'dsmgr-hint' }, t('noTagged'))
               : groupsWithRows.filter((group) => group.workspaceId || group.rows.length).map((group) => {
               const renderGroup = (accessAllowed) => {
@@ -1854,7 +2043,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (disposed) return;
           storage = loaded;
           store = persistence.createStore(storage, KEY);
-          readColors(); readTags(); readPinned();
+          readColors(); readTags(); readPinned(); readScope();
           stop = start();
         }).catch((error) => console.error(t('storageError'), error));
         return () => { disposed = true; stop?.(); };
@@ -1865,9 +2054,21 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const modeListeners = new Set();
         const modeSource = { subscribe: (listener) => { modeListeners.add(listener); return () => modeListeners.delete(listener); },
           getSnapshot: () => nativeMode };
-        const reconcile = () => {
+          const reconcile = () => {
           if (reconciling) return; reconciling = true;
           try {
+            if (!scopeState.failed && scopeState.scope.mode === 'workspace') {
+              const resolved = model.resolveScope(scopeState.scope, scopeWorkspaces());
+              if (resolved.missingWorkspace) {
+                scopeMissingNotice = true;
+                publishScope(resolved.scope, false);
+              }
+            }
+            if (scopeState.scope.mode === 'workspace' && nativeMode) {
+              nativeMode = false;
+              try { storage.setItem(MODE_KEY, 'true'); }
+              catch (error) { report(error); }
+            }
             adapter = discover();
             if ((!adapter || nativeMode) && disposeTree) {
               const dispose = disposeTree; disposeTree = undefined; dispose();
@@ -1887,14 +2088,20 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         });
 
         function Settings() {
-          const native = useSource(modeSource), [error, setError] = React.useState('');
+          const native = useSource(modeSource), currentScope = useSource(scopeSource), [error, setError] = React.useState('');
           // Same row shape as the native General settings toggles (title + description, switch on the right).
           return h('div', { className: 'dsmgr-setting' }, h('style', null, styles),
             h('div', null, h('div', { className: 'dsmgr-setting-title' }, t('treeView')),
               h('div', { className: 'dsmgr-setting-description' }, t('viewDescription')),
+              !native && currentScope.scope.mode === 'workspace' && h('div', { role: 'alert', className: 'dsmgr-setting-description' }, t('scopeNativeBlocked')),
               error && h('div', { role: 'alert', className: 'dsmgr-name-error' }, error)),
-            h(ui.Switch, { checked: !native, label: t('treeView'), onChange: (checked) => {
+            h(ui.Switch, { checked: !native, disabled: currentScope.scope.mode === 'workspace', label: t('treeView'), onChange: (checked) => {
               try {
+                if (!checked && currentScope.scope.mode === 'workspace') {
+                  if (native) setError('');
+                  else { report(new Error(t('scopeNativeBlocked'))); setError(''); }
+                  return;
+                }
                 storage.setItem(MODE_KEY, String(checked));
                 nativeMode = !checked; reconcile(); for (const listener of modeListeners) listener(); setError('');
               } catch (reason) { report(reason); setError(reason.message); }
@@ -1954,7 +2161,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (key === null || key === COLOR_KEY) readColors();
           if (key === null || key === TAG_KEY) readTags();
           if (key === null || key === PINNED_KEY) readPinned();
-          if (key !== null && key !== MODE_KEY) return;
+          if (key === null || key === SCOPE_KEY) readScope();
+          if (key !== null && key !== MODE_KEY && key !== SCOPE_KEY) return;
           nativeMode = storage.getItem(MODE_KEY) === 'false';
           reconcile(); for (const listener of modeListeners) listener();
         });
@@ -2009,6 +2217,9 @@ const styles = `
 .dsmgr-tags{display:inline-flex;align-items:center;gap:3px;margin-right:6px;flex:none}.dsmgr-tag-more{font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .dsmgr-hover-tags{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;line-height:16px;color:#cfd3d6}
 .dsmgr-filter-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;color:var(--dsw-alias-label-primary)}.dsmgr-filter-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsmgr header .dsmgr-filter-chip .dsmgr-icon-button{width:16px;height:16px}.dsmgr header .dsmgr-icon-button[data-active=true]{color:var(--dsw-alias-state-business-primary)}
+ .dsmgr-scope{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:180px;height:28px;padding:0 6px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:16px;text-align:left}.dsmgr-scope:hover,.dsmgr-scope[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.dsmgr-scope-prefix{flex:none;color:var(--dsw-alias-label-tertiary)}.dsmgr-scope-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsmgr-scope-arrow{flex:none;width:10px;height:10px;color:var(--dsw-alias-label-tertiary);transition:transform .15s var(--ds-ease-in-out)}.dsmgr-scope-arrow-open{transform:rotate(90deg)}.dsmgr header[data-search-open=true]{height:64px;min-height:64px;flex-wrap:wrap;align-content:flex-start;row-gap:4px}.dsmgr header[data-search-open=true] .dsmgr-scope{max-width:96px;flex:none}.dsmgr header[data-search-open=true] .dsmgr-scope-prefix{display:none}.dsmgr header[data-search-open=true] .dsmgr-search{order:10;flex:1 1 100%;width:100%;height:28px}
+.dsmgr-scope-notice{display:flex;align-items:center;gap:8px;margin:4px 8px;padding:6px 8px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover);font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary)}.dsmgr-scope-notice-text{min-width:0;flex:1;overflow-wrap:anywhere}.dsmgr-scope-switch{flex:none;padding:0 4px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-state-business-primary);font:inherit;cursor:pointer}.dsmgr-scope-switch:hover{background:var(--dsw-alias-interactive-bg-hover-accent)}
+@container(max-width:380px){.dsmgr-heading-label,.dsmgr-scope-prefix{display:none}.dsmgr-heading{flex:0 1 auto}.dsmgr-scope{flex:1 1 0;max-width:140px}}
 .dsmgr-tag-form{display:flex;flex-direction:column;gap:12px}.dsmgr-tag-fields{display:flex;align-items:center;gap:8px}.dsmgr-tag-fields>:first-child{flex:1;min-width:0}.dsmgr-color-large{width:44px;height:44px;flex:none}
 .dsmgr-picker-panel{display:flex;flex-direction:column;gap:10px;width:224px;padding:8px}.dsmgr-picker-presets{display:grid;grid-template-columns:repeat(8,20px);justify-content:space-between;row-gap:8px}.dsmgr-picker-preset,.dsmgr-picker-preview{width:20px;height:20px;padding:0;border:0;border-radius:50%;flex:none;cursor:pointer;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.15)}.dsmgr-picker-preset[aria-pressed=true]{box-shadow:0 0 0 2px var(--dsw-alias-bg-layer-2),0 0 0 3.5px var(--dsw-alias-state-business-primary)}
 .dsmgr-picker-sv{position:relative;height:140px;border-radius:var(--dsw-radius-sm);background-image:linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,transparent);cursor:crosshair;touch-action:none}.dsmgr-picker-thumb{position:absolute;box-sizing:border-box;width:12px;height:12px;margin:-6px 0 0 -6px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 1px rgba(0,0,0,.3);pointer-events:none}
@@ -2030,7 +2241,7 @@ const styles = `
 .dsmgr-hover-location{color:#cfd3d6;font-size:12px;line-height:16px;overflow-wrap:anywhere}
 .dsmgr-row.dsmgr-flash{animation:dsmgr-flash 1.2s ease-out}
 @keyframes dsmgr-flash{0%,35%{background:var(--dsw-alias-interactive-bg-active);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}100%{background:transparent;box-shadow:none}}
-@media(prefers-reduced-motion:reduce){.dsmgr-row.dsmgr-flash{animation:none;background:var(--dsw-alias-interactive-bg-active);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}}
+@media(prefers-reduced-motion:reduce){.dsmgr-row.dsmgr-flash{animation:none;background:var(--dsw-alias-interactive-bg-active);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}.dsmgr-scope-arrow{transition:none}}
 `;
 
 }};

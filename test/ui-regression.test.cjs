@@ -145,3 +145,50 @@ test('dragging uses the native row preview when the shell exports it, and the ar
   assert.match(source, /\.dsmgr-row\[data-drop-target=before\]::before,\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-6px\}\.dsmgr-row\[data-drop-target=after\]::after,\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-6px\}/);
   assert.match(source, /\.dsmgr-workspace-group\[data-drop-target=before\]::before\{top:-8px\}\.dsmgr-workspace-group\[data-drop-target=after\]::after\{bottom:-8px\}/);
 });
+
+test('scope selector and current-session notice stay compact, themed, and in the dsmgr namespace', () => {
+  assert.match(source, /h\(ScopeSelector, \{ scope: effectiveScope, workspaces: workspaces\.items/);
+  assert.match(source, /const selectedLabel = selected \? labelOf\(selected\) : t\('scopeAll'\);/);
+  assert.match(source, /'aria-label': t\('scopeLabel'\) \+ ': ' \+ selectedLabel, 'aria-haspopup': 'menu', 'aria-expanded': open/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-scope-prefix' \}, t\('scopePrefix'\)\)/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-scope-name' \}, selectedLabel\)/);
+  assert.match(source, /className: 'dsmgr-scope-notice', role: 'status'/);
+  assert.match(source, /className: 'dsmgr-scope-switch'/);
+  assert.match(source, /\.dsmgr-scope\{[^}]*min-width:0/);
+  assert.match(source, /\.dsmgr-scope-name\{[^}]*text-overflow:ellipsis;white-space:nowrap/);
+  assert.match(source, /\.dsmgr-scope-notice\{[^}]*var\(--dsw-alias-label-secondary\)/);
+  assert.match(source, /\.dsmgr-scope-switch\{[^}]*var\(--dsw-alias-state-business-primary\)/);
+});
+
+test('narrow header hides only static labels and keeps the filter chip, clear action, scope name, and controls', () => {
+  assert.match(source, /\.dsmgr header\{container-type:inline-size\}/);
+  assert.match(source, /h\('span', \{ className: 'dsmgr-heading-label' \}, t\('workspace'\)\)/);
+  assert.match(source, /className: 'dsmgr-filter-chip'/);
+  assert.match(source, /iconButton\(t\('clearFilter'\), 'CloseOutline', \(\) => setTagFilter\(null\)\)/);
+  const narrow = source.match(/@container\(max-width:380px\)\{((?:[^{}]*\{[^{}]*\})*)\}/);
+  assert.ok(narrow, 'Expected a 380px header container rule');
+  const rules = narrow[1];
+  assert.match(rules, /\.dsmgr-heading-label,\.dsmgr-scope-prefix\{display:none\}/);
+  assert.match(rules, /\.dsmgr-heading\{flex:0 1 auto\}/);
+  assert.match(rules, /\.dsmgr-scope\{[^}]*max-width:140px/);
+  assert.doesNotMatch(rules, /\.dsmgr-filter-chip|\.dsmgr-heading(?!-label)[^{]*\{[^}]*display:none|\.dsmgr-icon-button|\.dsmgr-search|\.dsmgr-actions/);
+});
+
+test('scope IDs use a named prefix and effects read the rendered scope snapshot', () => {
+  assert.match(source, /const WORKSPACE_SCOPE_PREFIX = 'workspace:';/);
+  assert.match(source, /function workspaceIdFromScopeItem\(id\)/);
+  assert.doesNotMatch(source, /workspaceId: id\.slice\(10\)/);
+  assert.match(source, /const renderedScope = scope\.scope;/);
+  assert.match(source, /if \(!scope\.failed && renderedScope\.mode === 'workspace'/);
+});
+
+test('duplicate scope labels disambiguate by path and search gives the input full header width', () => {
+  assert.match(source, /const duplicateTitles = new Set\(titles\.filter/);
+  assert.match(source, /return duplicateTitles\.has\(title\) && item\.path/);
+  assert.match(source, /h\('header', \{ 'data-search-open': searchOpen \|\| undefined \}/);
+  assert.match(source, /\.dsmgr header\[data-search-open=true\]\{[^}]*height:64px;min-height:64px;flex-wrap:wrap/);
+  assert.match(source, /\.dsmgr header\[data-search-open=true\] \.dsmgr-scope\{[^}]*max-width:96px/);
+  assert.match(source, /\.dsmgr header\[data-search-open=true\] \.dsmgr-scope-prefix\{display:none\}/);
+  assert.match(source, /\.dsmgr header\[data-search-open=true\] \.dsmgr-search\{order:10;flex:1 1 100%;width:100%;height:28px\}/);
+  assert.match(source, /disabled: currentScope\.scope\.mode === 'workspace'/);
+});
