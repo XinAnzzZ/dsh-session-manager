@@ -2316,7 +2316,7 @@ test('older shells without the drag preview hook fall back to the browser previe
 });
 
 // ---------------------------------------------------------------------------
-// Workspace scope selector (docs/prd-workspace-scope-filter.md)
+// Workspace scope selector regression coverage
 // ---------------------------------------------------------------------------
 const scopeMenu = tree => nodes(tree, node => node.type === 'native-menu' &&
   String(node.props.anchor?.props.className).split(' ').includes('dsmgr-scope'))[0];
@@ -2358,6 +2358,27 @@ test('scope selector defaults to all and persists the selected Workspace under t
   assert.equal(nodes(tree, node => ['session:s1', 'session:orphan'].includes(node.props['data-dsm-key'])).length, 0);
   assert.ok(row(tree, 'session:t1'));
   assert.equal(app.calls.some(call => ['createSession', 'openSession', 'startSession', 'openWorkspace'].includes(call[0])), false);
+});
+
+test('duplicate Workspace titles add path context while selection keeps stable IDs', async t => {
+  const app = setup(t);
+  app.workspaces.value.items = [
+    { workspaceId: 'a', path: 'E:/alpha', title: 'Same name', sessionIds: [] },
+    { workspaceId: 'b', path: 'E:/beta', title: 'Same name', sessionIds: [] },
+    { workspaceId: 'c', path: 'E:/unique', title: 'Unique', sessionIds: [] },
+  ];
+  const menu = scopeMenu(app.render());
+  assert.deepEqual(menu.props.items.map(item => item.label), [
+    'All workspaces', 'Same name (E:/alpha)', 'Same name (E:/beta)', 'Unique',
+  ]);
+  assert.deepEqual(menu.props.items.map(item => item.id), ['all', 'workspace:a', 'workspace:b', 'workspace:c']);
+  menu.props.onSelect('workspace:b');
+  await flush();
+  const selectedMenu = scopeMenu(app.render());
+  assert.equal(selectedMenu.props.selectedId, 'workspace:b');
+  assert.equal(selectedMenu.props.anchor.props.title, 'Same name (E:/beta)');
+  assert.equal(selectedMenu.props.anchor.props['aria-label'], 'Workspace scope: Same name (E:/beta)');
+  assert.equal(app.storage.other[SCOPE_KEY], JSON.stringify({ version: 1, mode: 'workspace', workspaceId: 'b' }));
 });
 
 test('corrupt scope preference falls back to all and preserves saved bytes', async t => {
@@ -2419,6 +2440,35 @@ test('scope preference syncs from another shell and a rejected write restores th
   assert.ok(row(tree, 'session:s1'));
   assert.equal(nodes(tree, node => node.props['data-dsm-key'] === 'session:t1').length, 0);
   assert.equal(app.storage.writes, 0);
+});
+
+test('scope write failure with corrupt recovery pauses later writes and preserves corrupt bytes', async t => {
+  const app = setup(t, { preferences: { [SCOPE_KEY]: JSON.stringify({ version: 1, mode: 'all', workspaceId: null }) } });
+  twoScopeWorkspaces(app);
+  app.render();
+  const originalSetItem = app.storage.setItem;
+  let scopeWrites = 0;
+  app.storage.setItem = (key, value) => {
+    if (key === SCOPE_KEY) {
+      scopeWrites++;
+      app.storage.other[SCOPE_KEY] = '{broken-after-write}';
+      throw new Error('Scope write failed');
+    }
+    originalSetItem(key, value);
+  };
+  scopeMenu(app.render()).props.onSelect('workspace:w2');
+  await flush();
+  let tree = app.render();
+  assert.equal(scopeWrites, 1);
+  assert.equal(app.storage.other[SCOPE_KEY], '{broken-after-write}');
+  assert.equal(scopeMenu(tree).props.selectedId, 'all');
+  assert.match(text(tree), /Workspace display scope could not be read/);
+  scopeMenu(tree).props.onSelect('workspace:w');
+  await flush();
+  tree = app.render();
+  assert.equal(scopeWrites, 1);
+  assert.equal(app.storage.other[SCOPE_KEY], '{broken-after-write}');
+  assert.equal(scopeMenu(tree).props.selectedId, 'all');
 });
 
 test('selected Workspace scope filters tree, pinned rows, summaries, and search results', async t => {
@@ -2536,6 +2586,65 @@ test('selected Workspace scope filters tree, pinned rows, summaries, and search 
   assert.equal(app.storage.writes, 0);
 });
 
+test('active scoped search stream uses the latest Workspace membership', async t => {
+  const app = setup(t);
+  twoScopeWorkspaces(app);
+  let release;
+  app.sessions.searchStream = async function* () {
+    yield { type: 'matches', items: [{ sessionId: 's1', snippet: 'first visible batch' }] };
+    await new Promise(resolve => { release = resolve; });
+    yield { type: 'matches', items: [
+      { sessionId: 'fresh', snippet: 'freshly moved into scope' },
+      { sessionId: 't1', snippet: 'other Workspace must stay hidden' },
+    ] };
+    yield { type: 'done', hasMore: false, available: true, complete: true };
+  };
+  scopeMenu(app.render()).props.onSelect('workspace:w');
+  await flush();
+  let tree = app.render();
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0]
+    .props.onChange({ target: { value: 'stream' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.match(text(tree), /first visible batch/);
+  app.sessions.value.byId.fresh = { id: 'fresh', title: 'Fresh', displayTitle: 'Fresh', updatedAt: 25, running: false };
+  app.sessions.value.ids.push('fresh');
+  app.sessions.set({ ...app.sessions.value });
+  app.workspaces.value.items[0].sessionIds.push('fresh');
+  app.workspaces.set({ ...app.workspaces.value });
+  app.render();
+  release();
+  await flush();
+  tree = app.render();
+  assert.match(text(tree), /freshly moved into scope/);
+  assert.doesNotMatch(text(tree), /other Workspace must stay hidden/);
+});
+
+test('scoped search can show the global Host hasMore hint without a visible hit', async t => {
+  const app = setup(t);
+  twoScopeWorkspaces(app);
+  app.sessions.searchStream = async function* () {
+    yield { type: 'done', hasMore: true, available: true, complete: true };
+  };
+  scopeMenu(app.render()).props.onSelect('workspace:w');
+  await flush();
+  let tree = app.render();
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0]
+    .props.onChange({ target: { value: 'global-limit' } });
+  app.render();
+  await new Promise(resolve => setTimeout(resolve, 280));
+  await flush();
+  tree = app.render();
+  assert.match(text(tree), /No matching sessions/);
+  assert.match(text(tree), /More results available\. Refine your search\./);
+});
+
 test('out-of-scope current session stays hidden until the explicit switch action', async t => {
   const app = setup(t);
   twoScopeWorkspaces(app);
@@ -2575,6 +2684,45 @@ test('out-of-scope current session stays hidden until the explicit switch action
   assert.equal(app.storage.other[SCOPE_KEY], JSON.stringify({ version: 1, mode: 'all', workspaceId: null }));
   assert.ok(row(tree, 'session:orphan'));
   assert.equal(app.calls.some(call => call[0] === 'openSession'), false);
+});
+
+test('out-of-scope locate preserves search, tag, and archive state', async t => {
+  const app = setup(t, { preferences: { [TAGS_KEY]: JSON.stringify({ version: 1,
+    tags: [{ id: 'todo', name: 'TODO', color: '#6366f1', once: false }], sessions: { s1: ['todo'] } }) } });
+  twoScopeWorkspaces(app);
+  app.sessions.value.byId.blank.retainedBy.mainView = 0;
+  app.sessions.value.byId.t1.retainedBy = { mainView: 1 };
+  let tree = app.render();
+  scopeMenu(tree).props.onSelect('workspace:w');
+  await flush();
+  tree = app.render();
+  const tagFilter = nodes(tree, node => node.type === 'native-menu' && node.props.anchor?.props['aria-label'] === 'Filter by tag')[0];
+  assert.ok(tagFilter);
+  tagFilter.props.onSelect('todo');
+  await flush();
+  tree = app.render();
+  assert.match(text(tree), /The current session is outside the displayed scope/);
+  const more = button(tree, 'Archived');
+  await app.click(more);
+  tree = app.render();
+  await app.click(button(tree, 'Search sessions'));
+  tree = app.render();
+  const input = nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0];
+  input.props.onChange({ target: { value: 'keep this query' } });
+  tree = app.render();
+  const queryInput = nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0];
+  assert.equal(queryInput.props.value, 'keep this query');
+  assert.ok(button(tree, 'Hide archived'));
+  await app.click(button(tree, 'Locate current session'));
+  tree = app.render();
+  const currentInput = nodes(tree, node => node.type === 'input' && node.props['aria-label'] === 'Search sessions')[0];
+  assert.ok(currentInput);
+  assert.equal(currentInput.props.value, 'keep this query');
+  assert.ok(button(tree, 'Hide archived'));
+  await app.click(button(tree, 'Close'));
+  tree = app.render();
+  assert.equal(nodes(tree, node => node.props.className === 'dsmgr-filter-chip').length, 1);
+  assert.match(text(tree), /The current session is outside the displayed scope/);
 });
 
 test('deleted selected Workspace falls back to all and preserves folder mappings', async t => {
@@ -2683,6 +2831,7 @@ test('single Workspace scope prevents native list mode from revealing all Worksp
   // Turning off tree view is blocked with an explanation while the scope is one Workspace.
   let settingsTree = app.renderSettings();
   assert.match(text(settingsTree), /Turn off tree view only after selecting All workspaces/);
+  assert.equal(app.renderToggle().props.disabled, true);
   app.renderToggle().props.onChange(false);
   let tree = app.render();
   assert.equal(app.storage.mode, null);
@@ -2695,6 +2844,33 @@ test('single Workspace scope prevents native list mode from revealing all Worksp
   assert.deepEqual(app.entries.get(WORKSPACES), [app.native]);
   assert.deepEqual(JSON.parse(app.storage.raw).folders.map(folder => folder.id), ['a', 'b']);
   assert.equal(app.storage.other[SCOPE_KEY], JSON.stringify({ version: 1, mode: 'all', workspaceId: null }));
+});
+
+test('saved native mode is restored to tree mode when a single Workspace scope is active', async t => {
+  const app = setup(t, { mode: 'false', preferences: { [SCOPE_KEY]: JSON.stringify({ version: 1, mode: 'workspace', workspaceId: 'w' }) } });
+  twoScopeWorkspaces(app);
+  assert.ok(app.entries.get(WORKSPACES).some(entry => entry.options.priority === -10));
+  const toggle = app.renderToggle();
+  assert.equal(toggle.props.checked, true);
+  assert.equal(toggle.props.disabled, true);
+  assert.match(text(app.renderSettings()), /Turn off tree view only after selecting All workspaces/);
+});
+
+test('native mode reconciles a deleted scoped Workspace before tree view remounts', async t => {
+  const app = setup(t, { compatible: false, mode: 'false', preferences: {
+    [SCOPE_KEY]: JSON.stringify({ version: 1, mode: 'workspace', workspaceId: 'w2' }),
+  } });
+  twoScopeWorkspaces(app);
+  app.workspaces.value.items = app.workspaces.value.items.filter(item => item.workspaceId !== 'w2');
+  app.emit(WORKSPACES);
+  app.storage.mode = 'true';
+  app.storage.emit('dsh.session-manager.tree-view', null);
+  app.entries.set(WORKSPACES, [app.native]);
+  app.emit(WORKSPACES);
+  app.render();
+  const tree = app.render();
+  assert.equal(scopeMenu(tree).props.selectedId, 'all');
+  assert.match(text(tree), /The selected workspace is no longer available/);
 });
 
 test('single Workspace scope disables pinned drags and preserves the global pinned preference', async t => {

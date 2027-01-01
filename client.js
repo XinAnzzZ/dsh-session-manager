@@ -715,6 +715,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
     },
   };
   const workspaceKey = (id) => 'workspace:' + JSON.stringify(id);
+  const WORKSPACE_SCOPE_PREFIX = 'workspace:';
+  const scopeItemId = (workspaceId) => WORKSPACE_SCOPE_PREFIX + workspaceId;
+  function workspaceIdFromScopeItem(id) {
+    return id.startsWith(WORKSPACE_SCOPE_PREFIX) ? id.slice(WORKSPACE_SCOPE_PREFIX.length) : id;
+  }
+  const workspaceTitleOf = (item, fallback) => item.title || item.path?.split(/[\\/]/).filter(Boolean).at(-1) || fallback;
   function useSource(source) {
     return React.useSyncExternalStore(source.subscribe, source.getSnapshot);
   }
@@ -956,19 +962,26 @@ module.exports = function createPlugin(React, model, persistence, ui) {
   // Header scope selector: only changes which Workspace groups are shown; it never opens or creates a session.
   function ScopeSelector({ scope, workspaces, t, onPick }) {
     const [open, setOpen] = React.useState(false);
-    const selectedId = scope.mode === 'all' ? 'all' : 'workspace:' + scope.workspaceId;
-    const titleOf = (item) => item.title || item.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace');
-    const selected = workspaces.find((item) => 'workspace:' + item.workspaceId === selectedId);
+    const selectedId = scope.mode === 'all' ? 'all' : scopeItemId(scope.workspaceId);
+    const titleOf = (item) => workspaceTitleOf(item, t('workspace'));
+    const selected = workspaces.find((item) => scopeItemId(item.workspaceId) === selectedId);
+    const titles = workspaces.map(titleOf);
+    const duplicateTitles = new Set(titles.filter((title, index) => titles.indexOf(title) !== index));
+    const labelOf = (item) => {
+      const title = titleOf(item);
+      return duplicateTitles.has(title) && item.path ? title + ' (' + item.path + ')' : title;
+    };
     const items = [{ id: 'all', label: t('scopeAll') }, ...workspaces.map((item) => ({
-      id: 'workspace:' + item.workspaceId, label: titleOf(item),
+      id: scopeItemId(item.workspaceId), label: labelOf(item),
     }))];
+    const selectedLabel = selected ? labelOf(selected) : t('scopeAll');
     return h(ui.Menu, { open, onClose: () => setOpen(false), portal: true, align: 'start', selectedId, selection: 'check', items,
       onSelect: (id) => { setOpen(false); onPick(id); },
-      anchor: h('button', { type: 'button', className: 'dsmgr-scope', title: selected ? titleOf(selected) : t('scopeAll'),
-        'aria-label': t('scopeLabel') + ': ' + (selected ? titleOf(selected) : t('scopeAll')), 'aria-haspopup': 'menu', 'aria-expanded': open,
+      anchor: h('button', { type: 'button', className: 'dsmgr-scope', title: selectedLabel,
+        'aria-label': t('scopeLabel') + ': ' + selectedLabel, 'aria-haspopup': 'menu', 'aria-expanded': open,
         onClick: (event) => { event.stopPropagation(); setOpen(!open); } },
       h('span', { className: 'dsmgr-scope-prefix' }, t('scopePrefix')),
-      h('span', { className: 'dsmgr-scope-name' }, selected ? titleOf(selected) : t('scopeAll')),
+      h('span', { className: 'dsmgr-scope-name' }, selectedLabel),
       icon('TriangleRightFill', { className: 'dsmgr-scope-arrow' + (open ? ' dsmgr-scope-arrow-open' : '') })) });
   }
   function TagDialog({ title, initial = {}, t, onSave, onClose }) {
@@ -1097,9 +1110,13 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         if (scopeState.failed) throw new Error(t('scopeStorageError'));
         try { writeScope(scope); }
         catch (error) {
-          const raw = storage.getItem(SCOPE_KEY);
-          try { publishScope(normalizeSavedScope(raw).scope, false); }
-          catch (reason) { report(reason); }
+          try {
+            const raw = storage.getItem(SCOPE_KEY);
+            publishScope(normalizeSavedScope(raw).scope, false);
+          } catch (reason) {
+            report(reason);
+            publishScope(model.initialScope(), true);
+          }
           throw error;
         }
       }
@@ -1186,6 +1203,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const [pinnedDrop, setPinnedDrop] = React.useState(null);
         const focusedPinned = React.useRef(null);
         const filterTag = tags.tags.find((tag) => tag.id === tagFilter) || null;
+        const renderedScope = scope.scope;
         // Each message remounts the native Toast so repeated text restarts its hold timer.
         const setMessage = (text) => setToast({ id: ++toastId.current, text });
         React.useEffect(() => {
@@ -1194,7 +1212,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           setMessage(t('scopeMissing'));
         }, [scope]);
         React.useEffect(() => {
-          if (!scopeState.failed && scopeState.scope.mode === 'workspace' && workspaces.phase === 'ready' && !scopeWorkspaces().includes(scopeState.scope.workspaceId)) {
+          if (!scope.failed && renderedScope.mode === 'workspace' && workspaces.phase === 'ready' && !scopeWorkspaces().includes(renderedScope.workspaceId)) {
             scopeMissingNotice = true;
             publishScope(model.initialScope(), false);
           }
@@ -1303,7 +1321,6 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (!q) { setRemote({ query: '', scope: scopeId, items: [], hasMore: false }); return; }
           const controller = new AbortController();
           const key = q + '\0' + scopeId;
-          const allowed = visibleIds;
           setRemote({ query: q, scope: scopeId, items: [], hasMore: false, loading: true });
           const timer = setTimeout(async () => {
             try {
@@ -1315,9 +1332,8 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 for await (const frame of frames) {
                   if (controller.signal.aborted) return;
                   if (frame.type === 'matches') {
-                    const items = effectiveScope.mode === 'all' ? frame.items : frame.items.filter((hit) => allowed.has(hit.sessionId));
                     setRemote((previous) => previous.query + '\0' + previous.scope !== key ? previous : { ...previous,
-                      items: [...previous.items, ...items] });
+                      items: [...previous.items, ...frame.items] });
                   } else if (frame.type === 'done') {
                     setRemote((previous) => previous.query + '\0' + previous.scope !== key ? previous : { ...previous, hasMore: frame.hasMore === true, loading: false });
                   }
@@ -1327,8 +1343,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
                 const result = await ctx.sessions.search(normalizedQuery, controller.signal);
                 if (controller.signal.aborted) return;
                 if (!result.ok) throw new Error(result.error.message);
-                setRemote({ query: q, scope: scopeId, ...result.value,
-                  items: effectiveScope.mode === 'all' ? result.value.items : result.value.items.filter((hit) => allowed.has(hit.sessionId)) });
+                setRemote({ query: q, scope: scopeId, ...result.value });
               }
             } catch (error) {
               if (!controller.signal.aborted) {
@@ -1460,7 +1475,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         }
         // Pinned order changes are UI preferences only: they never touch the folder store or its undo history.
         function movePinned(id, beforeId) {
-          if (!pinnedReorderEnabled || scopeState.scope.mode !== 'all') return;
+          if (!pinnedReorderEnabled || effectiveScope.mode !== 'all') return;
           try { changePinned((previous) => model.reorderPinned(previous, pinnedVisibleIds, id, beforeId)); }
           catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
         }
@@ -1598,11 +1613,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         React.useEffect(() => storage.subscribe((key, failure) => {
           if (key === PINNED_KEY) { if (failure) setMessage(t('failed') + ': ' + failure.message); return; }
           if (key === SCOPE_KEY) {
-            if (failure) {
-              report(failure);
-              try { readScope(); } catch (error) { report(error); }
-              setMessage(t('failed') + ': ' + failure.message);
-            }
+            if (failure) setMessage(t('failed') + ': ' + failure.message);
             return;
           }
           if (key !== KEY) return;
@@ -1625,7 +1636,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const undo = () => { store.undo(); setMessage(t('undone')); };
         const activity = model.treeActivity(state, effectiveScope.mode === 'all' ? workspaces : { ...workspaces, items: visibleGroups },
           { ...sessions, ids: sessions.ids.filter((id) => visibleIds.has(id)) }, statuses);
-        const workspaceTitle = (group) => group.title || group.path?.split(/[\\/]/).filter(Boolean).at(-1) || t('workspace');
+        const workspaceTitle = (group) => workspaceTitleOf(group, t('workspace'));
         const [reveal, setReveal] = React.useState(null);
         React.useEffect(() => {
           if (!reveal) return;
@@ -1903,11 +1914,12 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         return h('section', { className: 'dsmgr', ref: rootRef, onKeyDown: keyboard, 'aria-label': t('title'),
           onMouseDown: (event) => { if (!event.target?.closest?.('[data-pinned]')) focusedPinned.current = null; },
           style: Object.fromEntries(colors.flatMap((color, index) => color ? [['--dsmgr-tone-' + index, color]] : [])) },
-          h('style', null, styles), h('header', null, !searchOpen && h('span', { className: 'dsmgr-heading' }, filterTag
+          h('style', null, styles), h('header', { 'data-search-open': searchOpen || undefined }, !searchOpen && h('span', { className: 'dsmgr-heading' }, filterTag
               ? h('span', { className: 'dsmgr-filter-chip' }, tagDot(filterTag), h('span', { className: 'dsmgr-filter-name' }, filterTag.name),
                 iconButton(t('clearFilter'), 'CloseOutline', () => setTagFilter(null)))
               : h('span', { className: 'dsmgr-heading-label' }, t('workspace'))),
             iconButton(t('locateCurrent'), h(CrosshairIcon), () => {
+              if (currentOutsideScope) { setMessage(t('scopeCurrentMissing')); return; }
               setQuery(''); setSearchOpen(false); setTagFilter(null);
               if (archived.has(currentId)) setShowArchived(true);
               revealSession(currentId);
@@ -1915,7 +1927,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
             !searchOpen && !filterTag && activitySummary(activity.total, effectiveScope.mode === 'all' ? 'totalSummary' : 'workspaceSummary', { withWorkspace: true }),
             !searchOpen && h(TagFilter, { tags, active: tagFilter, t, onPick: (id) => setTagFilter((current) => current === id ? null : id) }),
             h(ScopeSelector, { scope: effectiveScope, workspaces: workspaces.items, t, onPick: (id) => {
-              try { changeScope(id === 'all' ? model.initialScope() : { version: 1, mode: 'workspace', workspaceId: id.slice(10) }); }
+              try { changeScope(id === 'all' ? model.initialScope() : { version: 1, mode: 'workspace', workspaceId: workspaceIdFromScopeItem(id) }); }
               catch (error) { report(error); setMessage(t('failed') + ': ' + error.message); }
             } }),
             searchOpen ? h('div', { className: 'dsmgr-search' }, icon('SearchOutline'),
@@ -2042,9 +2054,21 @@ module.exports = function createPlugin(React, model, persistence, ui) {
         const modeListeners = new Set();
         const modeSource = { subscribe: (listener) => { modeListeners.add(listener); return () => modeListeners.delete(listener); },
           getSnapshot: () => nativeMode };
-        const reconcile = () => {
+          const reconcile = () => {
           if (reconciling) return; reconciling = true;
           try {
+            if (!scopeState.failed && scopeState.scope.mode === 'workspace') {
+              const resolved = model.resolveScope(scopeState.scope, scopeWorkspaces());
+              if (resolved.missingWorkspace) {
+                scopeMissingNotice = true;
+                publishScope(resolved.scope, false);
+              }
+            }
+            if (scopeState.scope.mode === 'workspace' && nativeMode) {
+              nativeMode = false;
+              try { storage.setItem(MODE_KEY, 'true'); }
+              catch (error) { report(error); }
+            }
             adapter = discover();
             if ((!adapter || nativeMode) && disposeTree) {
               const dispose = disposeTree; disposeTree = undefined; dispose();
@@ -2071,7 +2095,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
               h('div', { className: 'dsmgr-setting-description' }, t('viewDescription')),
               !native && currentScope.scope.mode === 'workspace' && h('div', { role: 'alert', className: 'dsmgr-setting-description' }, t('scopeNativeBlocked')),
               error && h('div', { role: 'alert', className: 'dsmgr-name-error' }, error)),
-            h(ui.Switch, { checked: !native, label: t('treeView'), onChange: (checked) => {
+            h(ui.Switch, { checked: !native, disabled: currentScope.scope.mode === 'workspace', label: t('treeView'), onChange: (checked) => {
               try {
                 if (!checked && currentScope.scope.mode === 'workspace') {
                   if (native) setError('');
@@ -2138,7 +2162,7 @@ module.exports = function createPlugin(React, model, persistence, ui) {
           if (key === null || key === TAG_KEY) readTags();
           if (key === null || key === PINNED_KEY) readPinned();
           if (key === null || key === SCOPE_KEY) readScope();
-          if (key !== null && key !== MODE_KEY) return;
+          if (key !== null && key !== MODE_KEY && key !== SCOPE_KEY) return;
           nativeMode = storage.getItem(MODE_KEY) === 'false';
           reconcile(); for (const listener of modeListeners) listener();
         });
@@ -2193,7 +2217,7 @@ const styles = `
 .dsmgr-tags{display:inline-flex;align-items:center;gap:3px;margin-right:6px;flex:none}.dsmgr-tag-more{font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .dsmgr-hover-tags{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;line-height:16px;color:#cfd3d6}
 .dsmgr-filter-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;color:var(--dsw-alias-label-primary)}.dsmgr-filter-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsmgr header .dsmgr-filter-chip .dsmgr-icon-button{width:16px;height:16px}.dsmgr header .dsmgr-icon-button[data-active=true]{color:var(--dsw-alias-state-business-primary)}
-.dsmgr-scope{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:180px;height:28px;padding:0 6px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:16px;text-align:left}.dsmgr-scope:hover,.dsmgr-scope[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.dsmgr-scope-prefix{flex:none;color:var(--dsw-alias-label-tertiary)}.dsmgr-scope-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsmgr-scope-arrow{flex:none;width:10px;height:10px;color:var(--dsw-alias-label-tertiary);transition:transform .15s var(--ds-ease-in-out)}.dsmgr-scope-arrow-open{transform:rotate(90deg)}
+ .dsmgr-scope{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:180px;height:28px;padding:0 6px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:16px;text-align:left}.dsmgr-scope:hover,.dsmgr-scope[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}.dsmgr-scope-prefix{flex:none;color:var(--dsw-alias-label-tertiary)}.dsmgr-scope-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsmgr-scope-arrow{flex:none;width:10px;height:10px;color:var(--dsw-alias-label-tertiary);transition:transform .15s var(--ds-ease-in-out)}.dsmgr-scope-arrow-open{transform:rotate(90deg)}.dsmgr header[data-search-open=true]{height:64px;min-height:64px;flex-wrap:wrap;align-content:flex-start;row-gap:4px}.dsmgr header[data-search-open=true] .dsmgr-scope{max-width:96px;flex:none}.dsmgr header[data-search-open=true] .dsmgr-scope-prefix{display:none}.dsmgr header[data-search-open=true] .dsmgr-search{order:10;flex:1 1 100%;width:100%;height:28px}
 .dsmgr-scope-notice{display:flex;align-items:center;gap:8px;margin:4px 8px;padding:6px 8px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover);font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary)}.dsmgr-scope-notice-text{min-width:0;flex:1;overflow-wrap:anywhere}.dsmgr-scope-switch{flex:none;padding:0 4px;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-state-business-primary);font:inherit;cursor:pointer}.dsmgr-scope-switch:hover{background:var(--dsw-alias-interactive-bg-hover-accent)}
 @container(max-width:380px){.dsmgr-heading-label,.dsmgr-scope-prefix{display:none}.dsmgr-heading{flex:0 1 auto}.dsmgr-scope{flex:1 1 0;max-width:140px}}
 .dsmgr-tag-form{display:flex;flex-direction:column;gap:12px}.dsmgr-tag-fields{display:flex;align-items:center;gap:8px}.dsmgr-tag-fields>:first-child{flex:1;min-width:0}.dsmgr-color-large{width:44px;height:44px;flex:none}
